@@ -1,248 +1,744 @@
-"""Single-page evidence intake, human review, and verification."""
+"""PactCheck interface: a three-step guided flow written for everyday users.
 
-from dataclasses import replace
+Step 1 Add your documents → Step 2 Check the details → Step 3 Your result.
+Everything runs on this computer: local OCR, local rules, no AI service.
+"""
+
+from __future__ import annotations
+
+import html
 from datetime import date
-import os
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from uuid import uuid4
 
+import pandas as pd
 import streamlit as st
-from streamlit.errors import StreamlitSecretNotFoundError
 
-from pactcheck.case_ui import render_case_sections
-from pactcheck.demo import DEMO_NAMES, Demo, load_demo
-from pactcheck.extraction import MAX_LINES_PER_SIDE, ExtractionError, ReviewData, extract_evidence, manual_promise, prepare_manual_review
-from pactcheck.ingestion import MAX_FILE_BYTES, MAX_TEXT_CHARS, IngestionError, ingest_text, ingest_upload
-from pactcheck.results_ui import render_findings
-from pactcheck.review_ui import render_review
-from pactcheck.storage import LOCAL_DB, DemoStore, SavedDemoCase, StorageError, demo_snapshot, validated_edits
-from pactcheck.verification import verify_commitments
+from . import cloud, compare, fixtures, resume, summary
+from .drafts import build_draft
+from .ingestion import Evidence, EvidenceError, excerpt_status, ingest_file, ingest_text
+from .insights import forecast, ledger_rows, timeline
+from .reader import read_evidence
+from .schemas import CaseFacts, Commitment, Correction, ObservedCharge, case_verdict
+from .verification import rupees, totals_gap, verify
+
+# ------------------------------------------------------------------ plain-language labels
+
+ITEM_UI = {"Monthly plan": "plan", "Installation": "installation", "Delivery": "delivery",
+           "Discount": "discount", "Product": "product", "Other": "other"}
+KIND_UI = {"Price": "price", "Free": "waived_fee", "Discount": "absolute_discount",
+           "Cashback": "cashback", "Other": "other"}
+PROMISE_TAX_UI = {"Not mentioned": "unknown", "Extra": "exclusive", "Included": "inclusive"}
+BILL_TAX_UI = {"Not shown": "unknown", "Extra": "exclusive", "Included": "inclusive"}
+UNIT_FOR_ITEM = {"plan": "monthly", "installation": "once", "delivery": "order", "discount": "order", "product": "once"}
+
+NEXT_STEP = {
+    "activation_date": "Add the service start date.",
+    "tax_basis": "Check if the offer price includes GST.",
+    "tax_rate": "Check the GST % on the offer and bill.",
+    "conflict": "Two promises differ. Keep the one you accepted.",
+    "combined_period": "Ask the seller for a monthly breakdown.",
+    "partial_period": "Ask the seller how this part-month was charged.",
+    "billing_period": "Add the billing dates.",
+    "order_date": "Add the order date.",
+    "observed_amount": "Add the billed amount.",
+    "promised_amount": "Add the promised amount.",
+    "subtotal": "Add the order subtotal.",
+    "line_match": "Keep one bill line per item.",
+    "currency": "Only ₹ amounts are supported.",
+    "unsupported": "Compare this one yourself.",
+}
+
+VERDICT_BADGE = {
+    "matched": ("Correct", "ok"),
+    "potential_mismatch": ("Overcharged", "warn"),
+    "needs_review": ("Need info", "info"),
+    "not_yet_verifiable": ("Not billed yet", "grey"),
+}
 
 
-INTERFACE_CSS = Path(__file__).with_name("interface.css")
+# A receipt with a tick: "your bill, checked". Stroke icon in the style of modern UI icon sets.
+LOGO_SVG = (
+    "<svg viewBox='0 0 24 24' fill='none' stroke='#ffffff' stroke-width='1.8' stroke-linecap='round' "
+    "stroke-linejoin='round' aria-hidden='true'>"
+    "<path d='M6 2.75h12a1 1 0 0 1 1 1V21l-2.5-1.6L14 21l-2-1.6L10 21l-2.5-1.6L5 21V3.75a1 1 0 0 1 1-1z'/>"
+    "<path d='M8.5 11.2l2.3 2.3 4.7-4.7'/>"
+    "<path d='M9 16.2h6' opacity='.7'/>"
+    "</svg>"
+)
 
 
-def _setting(name: str) -> str | None:
-    if value := os.environ.get(name):
-        return value
-    try:
-        value = st.secrets.get(name)
-    except StreamlitSecretNotFoundError:
+def _css() -> None:
+    css = (Path(__file__).parent / "style.css").read_text(encoding="utf-8")
+    st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
+
+
+def _esc(text: str) -> str:
+    return html.escape(text or "")
+
+
+# ------------------------------------------------------------------ state helpers
+
+def _go(step: int) -> None:
+    st.session_state.step = step
+
+
+def _new_check() -> None:
+    keep = {"uploader_version": st.session_state.get("uploader_version", 0) + 1, "step": 1}
+    resume.delete(st.query_params.get("case"))
+    st.query_params.clear()
+    st.session_state.clear()
+    st.session_state.update(keep)
+
+
+def _set_case(facts: CaseFacts, origin: str, offer: str, bill: str, warnings: list[str],
+              confidence: dict[str, float] | None = None) -> None:
+    st.session_state.original = facts.model_copy(deep=True)
+    st.session_state.current = facts.model_copy(deep=True)
+    st.session_state.origin = origin
+    st.session_state.offer_used = offer
+    st.session_state.bill_used = bill
+    st.session_state.warnings = warnings
+    st.session_state.confidence = confidence or {}
+    st.session_state.pop("findings", None)
+    _load_widgets(facts)
+    _go(2)
+
+
+def _load_example(name: str) -> None:
+    case = fixtures.load(fixtures.DEMOS[name])
+    _set_case(case.facts, "example", case.offer_text, case.bill_text, [])
+    st.session_state.example = name
+
+
+def _manual() -> None:
+    facts = CaseFacts(commitments=[Commitment(promise_id="p1", kind="fixed_price")],
+                      charges=[ObservedCharge(item_id="c1")])
+    _set_case(facts, "manual", "", "", [])
+
+
+# ------------------------------------------------------------------ widgets <-> records
+
+def _money_text(value) -> str:
+    return "" if value is None else format(value.normalize(), "f")
+
+
+def _int_text(value) -> str:
+    return "" if value is None else str(value)
+
+
+def _load_widgets(facts: CaseFacts) -> None:
+    s = st.session_state
+    s.p_ids = [c.promise_id for c in facts.commitments]
+    s.c_ids = [c.item_id for c in facts.charges]
+    for c in facts.commitments:
+        k = c.promise_id
+        s[f"{k}:name"] = c.description if c.item in ("product", "other") else ""
+        s[f"{k}:item"] = next(lbl for lbl, v in ITEM_UI.items() if v == c.item)
+        s[f"{k}:kind"] = next(lbl for lbl, v in KIND_UI.items()
+                              if v == ("price" if c.kind in ("fixed_price", "promotional_price") else c.kind)
+                              ) if c.kind != "service_benefit" else "Something else"
+        s[f"{k}:amount"] = _money_text(c.amount)
+        s[f"{k}:tax"] = next(lbl for lbl, v in PROMISE_TAX_UI.items() if v == c.tax_mode)
+        s[f"{k}:rate"] = _money_text(c.tax_rate)
+        s[f"{k}:duration"] = _int_text(c.duration_months)
+        s[f"{k}:offset"] = _int_text(c.start_offset_months)
+        s[f"{k}:activation"] = c.activation_date
+        s[f"{k}:start"] = c.effective_start
+        s[f"{k}:end"] = c.effective_end
+        s[f"{k}:min"] = _money_text(c.min_subtotal)
+    for c in facts.charges:
+        k = c.item_id
+        s[f"{k}:name"] = c.description
+        s[f"{k}:item"] = next(lbl for lbl, v in ITEM_UI.items() if v == c.item)
+        s[f"{k}:amount"] = _money_text(c.amount)
+        s[f"{k}:tax"] = next(lbl for lbl, v in BILL_TAX_UI.items() if v == c.tax_mode)
+        s[f"{k}:rate"] = _money_text(c.tax_rate)
+        s[f"{k}:taxamt"] = _money_text(c.tax_amount)
+        s[f"{k}:pstart"] = c.period_start
+        s[f"{k}:pend"] = c.period_end
+        s[f"{k}:order"] = c.order_date
+        s[f"{k}:subtotal"] = _money_text(c.product_subtotal)
+        s[f"{k}:combined"] = c.combined_periods
+
+
+def _num(key: str, label: str, errors: list[str], *, integer: bool = False):
+    raw = str(st.session_state.get(key, "") or "").strip().replace(",", "").replace("₹", "").replace("%", "")
+    if not raw:
         return None
-    return value if isinstance(value, str) else None
-
-
-def _clear_review() -> None:
-    for key in ("review_data", "has_verified", "extraction_error", "review_initial_edits"):
-        st.session_state.pop(key, None)
-
-
-def _add_manual_promise() -> None:
-    review = st.session_state.review_data
-    st.session_state.review_data = replace(
-        review, commitments=(*review.commitments, manual_promise(review.evidence[0])),
-    )
-    st.session_state.has_verified = False
-
-
-def _new_check(scenario: Demo | None = None, *, baseline: ReviewData | None = None) -> None:
-    _clear_review()
-    state = st.session_state
-    for key in tuple(state):
-        if key.startswith(("review_", "draft_")):
-            del state[key]
-    state.case_id = baseline.evidence[0].case_id if baseline is not None else uuid4().hex
-    state.demo = scenario
-    state.cloud_consent = False
-    state.offer_text = ""
-    state.outcome_text = ""
-    if scenario is not None:
-        review = baseline or load_demo(state.case_id, scenario)
-        state.offer_text = review.evidence[0].raw_text
-        state.outcome_text = review.evidence[1].raw_text
-        state.review_data = review
-
-
-def _local_store() -> DemoStore | None:
-    if (
-        os.environ.get("PACTCHECK_LOCAL_STORAGE") == "1"
-        and st.get_option("server.address") in {"127.0.0.1", "::1"}
-    ):
-        return DemoStore(LOCAL_DB)
-    return None
-
-
-def _reopen(case: SavedDemoCase) -> None:
-    baseline = load_demo(case.case_id, case.scenario)
     try:
-        edits = validated_edits(case, baseline)
-    except StorageError as error:
-        st.session_state.storage_error = str(error)
-        return
-    _new_check(case.scenario, baseline=baseline)
-    st.session_state.review_initial_edits = edits
-    st.session_state.has_verified = True
-    st.session_state.storage_notice = "Saved demo reopened."
+        value = int(raw) if integer else Decimal(raw)
+    except (InvalidOperation, ValueError):
+        errors.append(f"“{st.session_state.get(key)}” in **{label}** is not a number. Use digits like 499, or leave it empty.")
+        return None
+    if value < 0:
+        errors.append(f"**{label}** can't be negative.")
+        return None
+    return value
 
 
-def _delete(store: DemoStore, case_id: str) -> None:
-    try:
-        deleted = store.delete(case_id)
-    except StorageError as error:
-        st.session_state.storage_error = str(error)
-        return
-    if deleted:
-        st.session_state.pop("saved_case", None)
-        if st.session_state.case_id == case_id:
-            _new_check()
-        st.session_state.storage_notice = "Saved demo deleted."
+def _show(value) -> str | None:
+    if value is None or value is False:
+        return None
+    return format(value.normalize(), "f") if isinstance(value, Decimal) else str(value)
 
 
-def _saved_cases(store: DemoStore) -> None:
-    with st.expander("Saved local demos"):
-        st.caption("This SQLite store keeps synthetic cases and typed edits on this computer.")
-        try:
-            cases = {case.case_id: case for case in store.list_cases()}
-        except StorageError as error:
-            st.error(str(error))
-            return
-        if not cases:
-            st.write("No saved demos yet.")
-            return
-        chosen = st.selectbox(
-            "Saved case", tuple(cases), key="saved_case",
-            format_func=lambda case_id: f"{DEMO_NAMES[cases[case_id].scenario]} · {case_id[:8]}",
+LABELS = {"item": "What it's about", "kind": "Promise type", "amount": "Amount", "tax_mode": "GST",
+          "tax_rate": "GST %", "duration_months": "Lasts for (months)", "start_offset_months": "Starts after (months)",
+          "activation_date": "Activation date", "effective_start": "Valid from", "effective_end": "Valid until",
+          "min_subtotal": "Minimum order", "tax_amount": "GST amount", "period_start": "Billing from",
+          "period_end": "Billing to", "order_date": "Order date", "product_subtotal": "Product subtotal",
+          "combined_periods": "Covers more than one month"}
+
+
+def _corrections(original, values: dict) -> list[Correction]:
+    if original is None:
+        return []
+    out = []
+    for name, new in values.items():
+        old = getattr(original, name)
+        if name == "kind":
+            same = (old in ("fixed_price", "promotional_price") and new in ("fixed_price", "promotional_price")) or old == new
+            if same:
+                continue
+        if _show(old) != _show(new):
+            out.append(Correction(field=LABELS.get(name, name), original=_show(old), corrected=_show(new)))
+    return out
+
+
+def _read_widgets() -> tuple[CaseFacts, list[str]]:
+    s = st.session_state
+    errors: list[str] = []
+    original: CaseFacts = s.original
+    orig_p = {c.promise_id: c for c in original.commitments}
+    orig_c = {c.item_id: c for c in original.charges}
+    current: CaseFacts = s.current
+    cur_p = {c.promise_id: c for c in current.commitments}
+    cur_c = {c.item_id: c for c in current.charges}
+
+    commitments = []
+    for n, k in enumerate(s.p_ids, start=1):
+        label = f"Promise {n}"
+        item = ITEM_UI[s[f"{k}:item"]]
+        kind = KIND_UI[s[f"{k}:kind"]]
+        duration = _num(f"{k}:duration", f"{label} · Lasts for", errors, integer=True)
+        offset = _num(f"{k}:offset", f"{label} · Starts after", errors, integer=True)
+        if kind == "price":
+            kind = "promotional_price" if duration or (orig_p.get(k) and orig_p[k].kind == "promotional_price") else "fixed_price"
+        values = dict(
+            item=item, kind=kind,
+            amount=None if kind == "waived_fee" else _num(f"{k}:amount", f"{label} · Amount", errors),
+            tax_mode=PROMISE_TAX_UI[s[f"{k}:tax"]], tax_rate=_num(f"{k}:rate", f"{label} · GST %", errors),
+            duration_months=duration, start_offset_months=offset,
+            activation_date=s.get(f"{k}:activation"), effective_start=s.get(f"{k}:start"),
+            effective_end=s.get(f"{k}:end"), min_subtotal=_num(f"{k}:min", f"{label} · Minimum order", errors),
         )
-        with st.container(horizontal=True):
-            st.button("Reopen saved demo", key="reopen_demo", on_click=_reopen, args=(cases[chosen],))
-            st.button("Delete saved demo", key="delete_demo", on_click=_delete, args=(store, chosen))
+        base = cur_p.get(k) or Commitment(promise_id=k)
+        data = base.model_dump()
+        data.update(values)
+        data["unit"] = UNIT_FOR_ITEM.get(item, base.unit)
+        data["relative_to_activation"] = bool(duration or offset)
+        typed_name = (s.get(f"{k}:name") or "").strip()
+        if item in ("product", "other"):
+            data["description"] = typed_name
+        elif not data["description"]:
+            data["description"] = s[f"{k}:item"]
+        data["corrections"] = [c.model_dump() for c in _corrections(orig_p.get(k), values)]
+        commitments.append(Commitment(**data))
 
-
-def _evidence_widgets(label: str, key: str):
-    with st.container(border=True, key=f"pactcheck_{key}", width=450):
-        st.subheader(label)
-        placeholder = "Paste the offer, message, or promotion terms…" if key == "offer" else "Paste the invoice or receipt text…"
-        text = st.text_area(
-            f"{label} Pasted text", key=f"{key}_text", max_chars=MAX_TEXT_CHARS,
-            on_change=_clear_review, label_visibility="collapsed", placeholder=placeholder, height=144,
+    charges = []
+    for n, k in enumerate(s.c_ids, start=1):
+        label = f"Bill line {n}"
+        values = dict(
+            item=ITEM_UI[s[f"{k}:item"]], amount=_num(f"{k}:amount", f"{label} · Amount", errors),
+            tax_mode=BILL_TAX_UI[s[f"{k}:tax"]], tax_rate=_num(f"{k}:rate", f"{label} · GST %", errors),
+            tax_amount=_num(f"{k}:taxamt", f"{label} · GST amount", errors),
+            period_start=s.get(f"{k}:pstart"), period_end=s.get(f"{k}:pend"), order_date=s.get(f"{k}:order"),
+            product_subtotal=_num(f"{k}:subtotal", f"{label} · Product subtotal", errors),
+            combined_periods=bool(s.get(f"{k}:combined")),
         )
-        upload = st.file_uploader(
-            f"{label} PDF or image", type=["pdf", "png", "jpg", "jpeg"],
-            key=f"{key}_file_{st.session_state.case_id}", max_upload_size=MAX_FILE_BYTES // (1024 * 1024),
-            on_change=_clear_review, label_visibility="collapsed",
-        )
-    return text, upload
+        base = cur_c.get(k) or ObservedCharge(item_id=k)
+        data = base.model_dump()
+        data.update(values)
+        data["description"] = (s.get(f"{k}:name") or "").strip() or s[f"{k}:item"]
+        data["corrections"] = [c.model_dump() for c in _corrections(orig_c.get(k), values)]
+        charges.append(ObservedCharge(**data))
+    return current.model_copy(update={"commitments": commitments, "charges": charges}), errors
 
 
-def _prepare_input(case_id, text, upload, *, side):
-    try:
-        if text.strip() or upload is None:
-            return ingest_text(case_id, text)
-        return ingest_upload(case_id, upload.name, upload.getvalue())
-    except IngestionError as error:
-        raise IngestionError(f"Check the {side} evidence. {error}") from None
-
-
-def _prepare_review(offer_input, outcome_input, *, use_ai: bool) -> ReviewData:
-    case_id = st.session_state.case_id
-    offer = _prepare_input(case_id, *offer_input, side="offer")
-    outcome = _prepare_input(case_id, *outcome_input, side="outcome")
-    if use_ai:
-        with st.spinner("Extracting evidence…"):
-            return extract_evidence(
-                offer, outcome, api_key=_setting("OPENAI_API_KEY"), model=_setting("OPENAI_MODEL"),
-            )
-    return prepare_manual_review(offer, outcome)
-
-
-def render_app() -> None:
-    st.set_page_config(page_title="PactCheck AI", page_icon="✓", layout="wide")
-    st.html(INTERFACE_CSS)
-    state = st.session_state
-    if "case_id" not in state:
-        _new_check()
-
-    with st.container(key="pactcheck_hero"):
-        st.html('<div class="pactcheck-mark" aria-hidden="true">✓</div>')
-        st.title("PactCheck AI", anchor=False)
-        st.write("See whether the bill matches what you were promised.")
-
-    with st.container(
-        key="pactcheck_navigation", horizontal=True, horizontal_alignment="distribute", vertical_alignment="center",
-    ):
-        progress = st.empty()
-        st.button("New check", key="new_check", on_click=_new_check)
-    with st.container(border=True, key="pactcheck_demos"):
-        st.markdown("### Try a sample case")
-        with st.container(horizontal=True):
-            for scenario, label in DEMO_NAMES.items():
-                st.button(label, key=f"demo_{scenario}", on_click=_new_check, args=(scenario,))
-    store = _local_store()
-    if store is not None:
-        _saved_cases(store)
-        if message := state.pop("storage_notice", None):
-            st.success(message)
-        if message := state.pop("storage_error", None):
-            st.error(message)
-    if state.demo is not None:
-        st.info("Synthetic demo result — no live AI request.")
-    st.header("Your evidence", anchor=False)
-    st.caption("Paste text or upload a PDF, PNG or JPEG for each side. Pasted text takes precedence.")
-    with st.container(key="pactcheck_evidence", horizontal=True, gap="medium"):
-        offer_input = _evidence_widgets("What was promised?", "offer")
-        outcome_input = _evidence_widgets("What happened?", "outcome")
-    if state.demo is None:
-        st.caption("Cloud extraction sends the selected text or images to OpenAI. Remove personal details you do not need to share.")
-        consent = st.checkbox("Send the selected evidence to OpenAI for extraction", key="cloud_consent")
+def _add(kind: str) -> None:
+    s = st.session_state
+    s.counter = s.get("counter", 0) + 1
+    current, _ = _read_widgets()
+    if kind == "promise":
+        current.commitments.append(Commitment(promise_id=f"p_new{s.counter}", kind="fixed_price"))
     else:
-        consent = False
+        current.charges.append(ObservedCharge(item_id=f"c_new{s.counter}"))
+    s.current = current
+    _load_widgets(current)
 
-    with st.container(horizontal=True):
-        run_ai = st.button(
-            "Retry extraction" if state.get("extraction_error") else "Extract with OpenAI",
-            key="extract", type="primary", disabled=not consent,
-        )
-        run_manual = st.button("Enter manually", key="manual")
 
-    if run_ai or run_manual:
-        try:
-            review = _prepare_review(offer_input, outcome_input, use_ai=run_ai)
-        except (IngestionError, ExtractionError) as error:
-            state.extraction_error = str(error)
+def _remove(record_id: str) -> None:
+    s = st.session_state
+    current, _ = _read_widgets()
+    current.commitments = [c for c in current.commitments if c.promise_id != record_id]
+    current.charges = [c for c in current.charges if c.item_id != record_id]
+    s.current = current
+    _load_widgets(current)
+
+
+def _check() -> None:
+    facts, errors = _read_widgets()
+    st.session_state.current = facts
+    if errors:
+        st.session_state.form_errors = errors
+        return
+    st.session_state.form_errors = []
+    st.session_state.findings = verify(facts)
+    _go(3)
+    # Keep the result if the page is left (a shop link can open in this same tab); Back restores it.
+    st.query_params["case"] = resume.save(st.session_state, st.query_params.get("case"))
+
+
+def _restore_from_address() -> None:
+    """Coming back to ?case=… (e.g. Back from Amazon) shows that result again."""
+    s = st.session_state
+    case_id = st.query_params.get("case")
+    if "current" in s or not case_id:
+        return
+    data = resume.load(case_id)
+    if data is None:
+        del st.query_params["case"]
+        return
+    for key, value in data.items():
+        if value is not None:
+            s[key] = value
+    _load_widgets(s.current)
+    s.step = 3
+
+
+def _back_to_review() -> None:
+    _load_widgets(st.session_state.current)
+    _go(2)
+
+
+# ------------------------------------------------------------------ layout pieces
+
+def _header() -> None:
+    st.markdown(
+        f"<div class='pc-brand'><div class='pc-logo'>{LOGO_SVG}</div><div class='pc-title'>Pact<span>Check</span></div></div>"
+        "<div class='pc-tagline'>Did you pay what you were promised?</div>",
+        unsafe_allow_html=True)
+    step = st.session_state.step
+    names = ["Add", "Review", "Result"]
+    pills = []
+    for n, name in enumerate(names, start=1):
+        cls = "active" if n == step else "done" if n < step else ""
+        mark = "✓" if n < step else str(n)
+        pills.append(f"<div class='pc-step {cls}'><span class='num'>{mark}</span>{name}</div>")
+    st.markdown(f"<div class='pc-steps'>{''.join(pills)}</div>", unsafe_allow_html=True)
+
+
+def _side(title: str, hint: str, role: str, placeholder: str):
+    st.markdown(f"<div class='pc-card-title'>{title}</div><div class='pc-hint'>{hint}</div>", unsafe_allow_html=True)
+    upload_tab, type_tab = st.tabs(["📷  Upload", "⌨️  Type"])
+    with upload_tab:
+        file = st.file_uploader(f"{role} file", type=["png", "jpg", "jpeg", "webp", "pdf"], label_visibility="collapsed",
+                                key=f"{role}_file_{st.session_state.get('uploader_version', 0)}")
+    with type_tab:
+        st.text_area(f"{role} text", key=f"{role}_text", height=140, label_visibility="collapsed", placeholder=placeholder)
+    return file
+
+
+def _step_documents() -> None:
+    with st.container(border=True):
+        left, right = st.columns(2, gap="large")
+        with left:
+            offer_file = _side("📩 The promise", "Offer screenshot, photo or text",
+                               "offer", "Sir 499 + GST for 3 months. Installation free.")
+        with right:
+            bill_file = _side("🧾 The bill", "Bill photo, PDF or text",
+                              "bill", "Plan ₹599 + GST 18% ₹107.82. Total ₹706.82")
+        if cloud.available():
+            st.session_state.setdefault("use_aws", True)  # on by default; users can switch it off
+            st.toggle("Read photos with AWS Textract (more accurate for handwriting and photos)", key="use_aws")
+        read = st.button("Check  →", type="primary", width="stretch")
+        if st.session_state.get("use_aws"):
+            st.markdown("<div class='pc-privacy'>☁️ Photos and scans are sent to Amazon Textract (US) to read. "
+                        "Text PDFs and typed text stay on your computer.</div>", unsafe_allow_html=True)
         else:
-            _clear_review()
-            state.review_data = review
-    if message := state.get("extraction_error"):
-        st.error(message)
+            st.markdown("<div class='pc-privacy'>🔒 Stays on your computer</div>", unsafe_allow_html=True)
+    if read:
+        _read_documents(offer_file, bill_file)
 
-    stage = "Evidence"
-    if baseline := state.get("review_data"):
-        stage = "Review"
-        st.divider()
-        reviewed = render_review(baseline, state.get("review_initial_edits"))
-        if baseline.mode == "manual" and len(baseline.commitments) < MAX_LINES_PER_SIDE:
-            st.button("Add another promise", key="add_promise", on_click=_add_manual_promise)
-        if st.button("Verify with Python", key="verify", type="primary", disabled=reviewed is None):
-            state.has_verified = True
-        if reviewed is not None and state.get("has_verified"):
-            stage = "Results"
-            analysis_date = date.today()
-            findings = verify_commitments(
-                reviewed.commitments, reviewed.charges, reviewed.evidence,
-                as_of=analysis_date, outcome_available=True,
-            )
-            render_findings(reviewed, findings)
-            render_case_sections(
-                reviewed, findings, DEMO_NAMES.get(state.demo, "Current check"), analysis_date,
-            )
-            if store is not None and reviewed.mode == "demo" and st.button("Save demo locally", key="save_demo"):
-                try:
-                    store.save(demo_snapshot(state.demo, baseline, reviewed))
-                except StorageError as error:
-                    st.error(str(error))
-                else:
-                    state.storage_notice = "Demo saved locally."
-                    st.rerun()
+    st.markdown("<div class='pc-hint' style='margin-top:1rem'>Try an example</div>", unsafe_allow_html=True)
+    examples = [("📶 Broadband overcharge", "Broadband mismatch"),
+                ("📶 Broadband correct", "Broadband valid bill"),
+                ("🛒 Delivery fee", "Shopping delivery fee")]
+    cols = st.columns(3)
+    for col, (label, name) in zip(cols, examples):
+        col.button(label, on_click=_load_example, args=(name,), width="stretch")
+    st.button("✍️  Enter manually", on_click=_manual, type="tertiary")
 
-    steps = " → ".join(f"<b>{step}</b>" if step == stage else step for step in ("Evidence", "Review", "Results"))
-    progress.html(f'<div class="pactcheck-stage" aria-label="Current step: {stage}">{steps}</div>')
+
+def _collect(role: str, label: str, file) -> Evidence:
+    text = st.session_state.get("offer_text" if role == "offer" else "bill_text", "")
+    if text.strip():
+        return ingest_text(role, text)
+    if file is not None:
+        return ingest_file(role, file.name, file.getvalue(), use_aws=bool(st.session_state.get("use_aws")))
+    raise EvidenceError(f"Add {label}.")
+
+
+def _read_documents(offer_file, bill_file) -> None:
+    with st.spinner("Reading…"):
+        try:
+            offer = _collect("offer", "the promise", offer_file)
+            bill = _collect("outcome", "the bill", bill_file)
+        except EvidenceError as exc:
+            st.error(str(exc))
+            return
+        facts, warnings = read_evidence(offer, bill)
+    warnings = [e.note for e in (offer, bill) if e.note][:1] + warnings  # e.g. AWS unavailable, read locally
+    for record in [*facts.commitments, *facts.charges]:
+        evidence = offer if isinstance(record, Commitment) else bill
+        for ref in record.sources:
+            ref.status = excerpt_status(ref.excerpt, evidence.text, image_derived=evidence.image_derived)  # type: ignore[assignment]
+    if not facts.commitments:
+        facts.commitments.append(Commitment(promise_id="p1", kind="fixed_price"))
+    if not facts.charges:
+        facts.charges.append(ObservedCharge(item_id="c1"))
+    confidence = {"offer": offer.confidence, "bill": bill.confidence}
+    _set_case(facts, "read", offer.text, bill.text, warnings, confidence)
+    st.rerun()
+
+
+def _quote(record) -> None:
+    for ref in record.sources:
+        note = {"verified": "From your document",
+                "image_derived": "From your photo. Please compare.",
+                "unverified": "Not found in your document",
+                "user_entered": "Typed by you"}[ref.status]
+        st.markdown(f"<div class='pc-quote'>“{_esc(ref.excerpt)}”<small>{note}</small></div>", unsafe_allow_html=True)
+
+
+def _promise_card(n: int, k: str, original: Commitment | None) -> None:
+    s = st.session_state
+    with st.container(border=True):
+        head, rm = st.columns([5, 1])
+        head.markdown(f"<div class='pc-card-title'>Promise {n}</div>", unsafe_allow_html=True)
+        rm.button("✕", key=f"{k}:rm", on_click=_remove, args=(k,), type="tertiary", help="Remove")
+        if original:
+            _quote(original)
+        a, b = st.columns(2)
+        a.selectbox("Item", list(ITEM_UI), key=f"{k}:item")
+        b.selectbox("Promise", list(KIND_UI), key=f"{k}:kind")
+        if ITEM_UI[s[f"{k}:item"]] in ("product", "other"):
+            st.text_input("Name", key=f"{k}:name", placeholder="Soundbar", help="Used to find it on the bill")
+        free = KIND_UI[s[f"{k}:kind"]] == "waived_fee"
+        a, b, c = st.columns([1.1, 1.2, 0.8])
+        if free:
+            a.text_input("Amount ₹", value="Free", disabled=True, key=f"{k}:free_display")
+        else:
+            a.text_input("Amount ₹", key=f"{k}:amount", placeholder="499")
+        b.selectbox("GST", list(PROMISE_TAX_UI), key=f"{k}:tax")
+        c.text_input("GST %", key=f"{k}:rate", placeholder="18")
+        with st.expander("📅 Dates"):
+            a, b, c = st.columns(3)
+            a.text_input("Lasts (months)", key=f"{k}:duration", placeholder="3", help="From activation")
+            b.date_input("Activated on", key=f"{k}:activation", format="DD/MM/YYYY")
+            c.text_input("Starts after (months)", key=f"{k}:offset", placeholder="3")
+            a, b, c = st.columns(3)
+            a.date_input("Valid from", key=f"{k}:start", format="DD/MM/YYYY")
+            b.date_input("Valid until", key=f"{k}:end", format="DD/MM/YYYY")
+            c.text_input("Min. order ₹", key=f"{k}:min", placeholder="999")
+
+
+def _charge_card(n: int, k: str, original: ObservedCharge | None) -> None:
+    with st.container(border=True):
+        head, rm = st.columns([5, 1])
+        head.markdown(f"<div class='pc-card-title'>Bill line {n}</div>", unsafe_allow_html=True)
+        rm.button("✕", key=f"{k}:rm", on_click=_remove, args=(k,), type="tertiary", help="Remove")
+        if original:
+            _quote(original)
+        st.text_input("Name", key=f"{k}:name", placeholder="Soundbar")
+        a, b = st.columns(2)
+        a.selectbox("Item", list(ITEM_UI), key=f"{k}:item")
+        b.text_input("Amount ₹", key=f"{k}:amount", placeholder="599", help="Leave empty if not shown")
+        a, b, c = st.columns([1.2, 0.8, 1.1])
+        a.selectbox("GST", list(BILL_TAX_UI), key=f"{k}:tax")
+        b.text_input("GST %", key=f"{k}:rate", placeholder="18")
+        c.text_input("GST ₹", key=f"{k}:taxamt", placeholder="107.82")
+        with st.expander("📅 Dates"):
+            a, b, c = st.columns(3)
+            a.date_input("Billed from", key=f"{k}:pstart", format="DD/MM/YYYY")
+            b.date_input("Billed to", key=f"{k}:pend", format="DD/MM/YYYY")
+            c.date_input("Order date", key=f"{k}:order", format="DD/MM/YYYY")
+            a, b = st.columns([1, 2])
+            a.text_input("Subtotal ₹", key=f"{k}:subtotal")
+            b.checkbox("Covers several months", key=f"{k}:combined")
+
+
+def _step_review() -> None:
+    s = st.session_state
+    original: CaseFacts = s.original
+    st.markdown("### Review")
+    st.markdown("<div class='pc-hint'>Fix mistakes. Leave unknowns empty.</div>", unsafe_allow_html=True)
+    if s.origin == "example":
+        st.info("📘 Sample data. Try changing a number.")
+    for side, score in s.get("confidence", {}).items():
+        if score < 0.85:
+            st.warning(f"{'Offer' if side == 'offer' else 'Bill'} photo was hard to read. Check the numbers.")
+    for warning in s.get("warnings", []):
+        st.warning(warning)
+    if s.offer_used or s.bill_used:
+        with st.expander("👀 Text we read"):
+            a, b = st.columns(2)
+            a.caption("Promise")
+            a.text(s.offer_used or "")
+            b.caption("Bill")
+            b.text(s.bill_used or "")
+
+    orig_p = {c.promise_id: c for c in original.commitments}
+    orig_c = {c.item_id: c for c in original.charges}
+    st.markdown("#### 📩 Promised")
+    for n, k in enumerate(s.p_ids, start=1):
+        _promise_card(n, k, orig_p.get(k))
+    st.button("＋ Add promise", on_click=_add, args=("promise",), type="tertiary")
+    st.markdown("#### 🧾 Charged")
+    for n, k in enumerate(s.c_ids, start=1):
+        _charge_card(n, k, orig_c.get(k))
+    st.button("＋ Add bill line", on_click=_add, args=("charge",), type="tertiary")
+
+    for error in s.get("form_errors", []):
+        st.error(error)
+    back, go = st.columns([1, 2])
+    back.button("←  Back", on_click=_go, args=(1,), width="stretch")
+    go.button("See result  →", type="primary", on_click=_check, width="stretch")
+
+
+def _item_name(promise: Commitment) -> str:
+    if (promise.item in ("product", "other") or promise.detail) and promise.description:
+        return promise.description
+    return next(lbl for lbl, v in ITEM_UI.items() if v == promise.item).split(" /")[0]
+
+
+def _answer(findings, promises: dict[str, Commitment], facts: CaseFacts | None = None) -> str:
+    """The big Yes / No / Can't tell box. Returns 'yes', 'diff', 'no' or 'unknown'.
+
+    When both documents show a grand total, the headline is bill total minus quote total (the money
+    actually at stake); the items below explain it, and any part they can't explain is shown openly.
+    """
+    result = summary.answer(findings, facts)
+    extra = "".join(f"<div class='sub' style='margin-top:.4rem'>{_esc(n)}</div>" for n in result.notes)
+    st.markdown(f"<div class='pc-hero {result.style}'><div class='question'>Were you overcharged?</div>"
+                f"<div class='headline'>{result.icon} {_esc(result.headline)}</div><div class='sub'>{_esc(result.sub)}</div>"
+                f"{extra}</div>", unsafe_allow_html=True)
+    return result.kind
+
+
+def _name(f, promises: dict[str, Commitment]) -> str:
+    return f.label if f.charge_only else _item_name(promises[f.promise_id])
+
+
+def _summary_rows(findings, promises: dict[str, Commitment]) -> None:
+    rows = []
+    for f in findings:
+        name = _esc(_name(f, promises))
+        if f.charge_only:
+            line, cls = f"+{rupees(f.delta)} not in offer", "warn"
+        elif f.verdict == "potential_mismatch" and f.delta is not None and f.delta > 0:
+            line, cls = f"+{rupees(f.delta)}", "warn"
+        elif f.verdict == "potential_mismatch":
+            line, cls = f"{rupees(abs(f.delta or 0))} less", "ok"
+        elif f.verdict == "matched":
+            line, cls = "Correct", "ok"
+        elif f.verdict == "needs_review":
+            line, cls = "Need info", "info"
+        else:
+            line, cls = "Not billed yet", "grey"
+        badges = f"<span class='pc-badge {cls}'>{line}</span>"
+        if f.feature_diffs:
+            d = f.feature_diffs[0]
+            badges = (f"<span class='pc-badge warn'>{_esc(d.feature)}: {_esc(d.billed)}</span>"
+                      + ("" if line == "Correct" else badges))
+        rows.append(f"<div class='pc-row'><span>{name}</span><span>{badges}</span></div>")
+    st.markdown(f"<div class='pc-rows'>{''.join(rows)}</div>", unsafe_allow_html=True)
+
+
+def _after_colon(line: str) -> str:
+    text = line.split(": ", 1)[1] if ": " in line else line
+    return text.replace(" tax ", " GST ").replace("% tax", "% GST").replace("including tax", "incl. GST")
+
+
+def _proof(record, text: str) -> None:
+    """The exact words from the document that support this line."""
+    if record is None:
+        return
+    for c in record.corrections:
+        st.caption(f"✏️ Edited {c.field}: {c.original or 'empty'} → {c.corrected or 'empty'}")
+    if record.sources:
+        quotes = " · ".join(f"“{_esc(' '.join(r.excerpt.split()))}”" for r in record.sources)
+        st.markdown(f"<div class='pc-quote'>{quotes}</div>", unsafe_allow_html=True)
+
+
+def _step(n: int, title: str, body: str) -> None:
+    st.markdown(f"<div class='pc-stepline'><span class='n'>{n}</span><div><b>{title}</b><br>{body}</div></div>",
+                unsafe_allow_html=True)
+
+
+def _how_card(finding, promise: Commitment | None, charge: ObservedCharge | None) -> None:
+    """Step-by-step explanation of one item."""
+    label, cls = VERDICT_BADGE[finding.verdict]
+    if finding.feature_diffs and finding.verdict == "matched":
+        label, cls = "Different item", "warn"
+    s = st.session_state
+    if finding.charge_only:
+        label, cls = "Not in offer", "warn"
+    with st.container(border=True):
+        title = finding.label if finding.charge_only else _item_name(promise)
+        st.markdown(f"<div class='pc-card-title'>{_esc(title)}<span class='pc-badge {cls}'>{label}</span></div>",
+                    unsafe_allow_html=True)
+        if finding.delta is not None and len(finding.breakdown) >= 2:
+            if finding.charge_only:
+                _step(1, "Promised", "Not in the offer")
+            else:
+                _step(1, "Promised", "Free" if promise.kind == "waived_fee" else _esc(_after_colon(finding.breakdown[0])))
+                _proof(promise, s.offer_used)
+            _step(2, "Charged", _esc(_after_colon(finding.breakdown[1])))
+            _proof(charge, s.bill_used)
+            delta = finding.delta
+            if finding.delta_basis == "discount":
+                maths = f"{rupees(finding.expected)} promised, {rupees(finding.observed)} given = <b>{rupees(abs(delta))}</b> missing"
+            elif delta == 0:
+                maths = "<b>₹0.00</b>, correct"
+            else:
+                word = "extra" if delta > 0 else "less"
+                maths = f"{rupees(finding.observed)} − {rupees(finding.expected)} = <b>{rupees(abs(delta))} {word}</b>"
+            if finding.charge_only:
+                maths = f"<b>{rupees(delta)} extra</b>"
+            if finding.base_delta and finding.tax_delta is not None and delta > 0:
+                maths += f"<br><small>{rupees(finding.base_delta)} price + {rupees(finding.tax_delta)} GST</small>"
+            if finding.delta_basis == "before_tax":
+                maths += "<br><small>Before GST</small>"
+            _step(3, "Difference", maths)
+        else:
+            st.write(finding.explanation)
+            if finding.verdict == "needs_review":
+                st.markdown(f"<div class='pc-next'><b>Next:</b> {_esc(NEXT_STEP.get(finding.question or '', NEXT_STEP['unsupported']))}</div>",
+                            unsafe_allow_html=True)
+            _proof(promise, s.offer_used)
+            _proof(charge, s.bill_used)
+        for d in finding.feature_diffs:
+            st.markdown(f"<div class='pc-diff'><b>{_esc(d.feature)}:</b> promised {_esc(d.promised)}, "
+                        f"billed {_esc(d.billed)}</div>", unsafe_allow_html=True)
+
+
+def _compare_online(facts: CaseFacts) -> None:
+    """Search shops for the billed product; if the user types a listing's price, compare it."""
+    item = compare.purchase(facts)
+    if item is None:
+        return
+    with st.container(border=True):
+        st.markdown("<div class='pc-card-title'>🛒 Compare online</div>", unsafe_allow_html=True)
+        each = " each" if item.quantity > 1 else ""
+        st.markdown(f"<div class='pc-rows'><div class='pc-row'><span>{_esc(item.query)}</span>"
+                    f"<span><b>{rupees(item.paid_each)}</b>{each}</span></div></div>", unsafe_allow_html=True)
+        query = st.text_input("Search for", value=item.query, key=f"cmp_query_{item.query}")  # resets if the product changes
+        for column, (shop, url) in zip(st.columns(len(compare.SHOPS)), compare.search_links(query or item.query)):
+            column.link_button(shop, url, width="stretch")
+        price_col, where_col = st.columns(2)
+        typed = price_col.text_input("Price you found (₹)", key="cmp_price", placeholder="e.g. 42,999")
+        where = where_col.text_input("Website", key="cmp_where", placeholder="e.g. Amazon")
+        if typed.strip():
+            online = compare.parse_price(typed)
+            if online is None:
+                st.caption("Type a price like 42,999.")
+            else:
+                result = compare.compare(item.paid_each, online, where)
+                cls, icon = ("warn", "⚠️") if result.kind == "cheaper_online" else ("ok", "✅")
+                st.markdown(f"<div class='pc-hero {cls}' style='margin-top:.5rem'><div class='headline'>{icon} "
+                            f"{_esc(result.headline)}</div><div class='sub'>{_esc(result.sub)}</div></div>",
+                            unsafe_allow_html=True)
+        st.caption("Opens the shop's search; only the search words are sent. If it opens in this tab, "
+                   "press Back to return here. PactCheck doesn't fetch prices, so pick a listing that's the same product.")
+
+
+def _step_result() -> None:
+    s = st.session_state
+    facts: CaseFacts = s.current
+    if s.origin == "example":
+        st.caption("📘 Sample data")
+    promises = {c.promise_id: c for c in facts.commitments}
+    charges = {c.item_id: c for c in facts.charges}
+    order = {"potential_mismatch": 0, "needs_review": 1, "matched": 2, "not_yet_verifiable": 3}
+    findings = sorted(s.findings, key=lambda f: order[f.verdict])
+    answer = _answer(findings, promises, facts)
+    _summary_rows(findings, promises)
+    gap = totals_gap(facts, findings)
+    if gap and gap[0] > gap[1] and answer != "gst":
+        st.markdown(f"<div class='pc-rows'><div class='pc-row'><span>Not explained by any item</span>"
+                    f"<span><span class='pc-badge warn'>+{rupees(gap[0] - gap[1])} check the bill</span></span></div></div>",
+                    unsafe_allow_html=True)
+    for f in findings:
+        if f.verdict == "needs_review":
+            st.markdown(f"<div class='pc-next'><b>{_esc(_name(f, promises))}:</b> "
+                        f"{_esc(NEXT_STEP.get(f.question or '', NEXT_STEP['unsupported']))}</div>", unsafe_allow_html=True)
+    title = {"yes": "🔍  How?", "diff": "🔍  What's different?", "gst": "🔍  How?", "no": "🔍  How we checked",
+             "unknown": "🔍  Details"}[answer]
+    with st.expander(title, expanded=False):
+        for finding in findings:
+            _how_card(finding, promises.get(finding.promise_id), charges.get(finding.observed_item_id or ""))
+
+    verdict = case_verdict(findings)
+    with st.container(border=True):
+        st.markdown("<div class='pc-card-title'>💬 Message to the seller</div>", unsafe_allow_html=True)
+        if verdict == "matched" and not any(f.feature_diffs for f in findings):
+            st.caption("Nothing to dispute.")
+        lang = st.radio("Language", ["English", "தமிழ்"], horizontal=True, key="draft_lang", label_visibility="collapsed")
+        code = "en" if lang == "English" else "ta"
+        draft = build_draft(facts, findings, code)
+        st.code(draft, language=None, wrap_lines=True)
+        st.caption("Tap the copy icon. Nothing is sent.")
+
+    _compare_online(facts)
+
+    with st.expander("More"):
+        ledger, events, expected = st.tabs(["Promises", "Timeline", "Monthly"])
+        with ledger:
+            st.dataframe(pd.DataFrame(ledger_rows(facts, findings)), hide_index=True, width="stretch")
+        with events:
+            for event in timeline(facts, date.today()):
+                when = event.when.strftime("%d %b %Y") if event.when else "Unknown"
+                st.markdown(f"- **{when}** · {event.label}")
+        with expected:
+            plan = forecast(facts)
+            if plan.reason:
+                st.caption(plan.reason)
+            else:
+                st.dataframe(pd.DataFrame([{
+                    "Month": r.month, "Before GST": rupees(r.base) if r.base is not None else "",
+                    "GST": rupees(r.tax) if r.tax is not None else "",
+                    "Total": rupees(r.total) if r.total is not None else "Unknown",
+                } for r in plan.rows]), hide_index=True, width="stretch")
+
+    back, new = st.columns(2)
+    back.button("←  Edit", on_click=_back_to_review, width="stretch")
+    new.button("New check", on_click=_new_check, type="primary", width="stretch")
+
+
+def main() -> None:
+    st.set_page_config(page_title="PactCheck", page_icon="✅", layout="centered", initial_sidebar_state="collapsed")
+    _css()
+    st.session_state.setdefault("step", 1)
+    _restore_from_address()
+    if st.session_state.step > 1 and "original" not in st.session_state:
+        st.session_state.step = 1
+    _header()
+    if st.session_state.step == 1:
+        _step_documents()
+    elif st.session_state.step == 2:
+        _step_review()
+    else:
+        _step_result()
+    st.markdown("<div class='pc-privacy' style='margin-top:2rem'>Guidance only, not legal advice</div>", unsafe_allow_html=True)

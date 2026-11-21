@@ -1,1 +1,1 @@
-"""PactCheck AI application package."""
+"""PactCheck AI: check written promises against bills, with proof."""

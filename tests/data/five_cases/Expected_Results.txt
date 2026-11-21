@@ -1,0 +1,17 @@
+PactCheck AI - five synthetic retail test cases
+For each case, upload Salesperson_Quotation.pdf as the promise and Retail_Tax_Invoice.pdf as the invoice.
+Expected differences below are in INR. Each case changes a single aspect of a matching order.
+
+Case 01 | Unit price increased | expected 12,999.00 | billed 13,999.00 | possible overcharge 1,000.00
+Case 02 | Promised discount omitted | expected 6,999.00 | billed 7,499.00 | possible overcharge 500.00
+Case 03 | Waived delivery fee charged | expected 6,299.00 | billed 6,448.00 | possible overcharge 149.00
+Case 04 | GST added to a tax-inclusive price | expected 11,800.00 | billed 13,924.00 | possible overcharge 2,124.00
+Case 05 | An extra unit was billed | expected 899.00 | billed 1,798.00 | possible overcharge 899.00
+
+Offline PDF mode can read the text; supply the comparison fields under See details > Fix a reading.
+Use INR, the same item label on both sides, and unit Once.
+01: Fixed price for the monitor; 12,999.00 vs 13,999.00, both tax-inclusive.
+02: Absolute discount on product subtotal; 500.00 vs 0.00. Minimum subtotal 5,000.00; actual subtotal 7,499.00. Order date 20 Nov 2026, valid through 25 Nov 2026.
+03: Waived delivery fee; 0.00 vs 149.00 tax-inclusive. Order date 20 Nov 2026, valid through 25 Nov 2026.
+04: Fixed item price; 11,800.00 vs 13,924.00, both tax-inclusive.
+05: Fixed total for the ordered cable line; one quoted unit totals 899.00, two billed units total 1,798.00. Compare line totals, both tax-inclusive.

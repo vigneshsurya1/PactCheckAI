@@ -1,93 +1,73 @@
-# PactCheck AI
+# PactCheck
 
-PactCheck AI is a Streamlit project for checking written broadband and online shopping promises against bills and receipts.
+**Check if your bill matches what the seller promised in three simple steps.**
 
-## Windows PowerShell setup
+PactCheck helps anyone check whether a seller's written or texted offer matches what they were charged. It reads screenshots, photos and PDFs, and also accepts typed or pasted text. You check the details it found, then see what was promised, what was charged, and any difference the evidence supports. If something is missing, PactCheck tells you exactly what to look for next. The prototype covers broadband bills and online shopping receipts.
 
-The local build was checked with Python 3.13.1 on Windows. Run these commands from the project folder:
+**Runs 100% on your computer.** There's no AI service and no internet upload. Text is read from images with a local OCR engine (RapidOCR/ONNX), and every amount and verdict comes from fixed, tested Python rules.
+
+## The three steps
+
+1. **Add your documents**: upload a photo, screenshot or PDF (max 8 MB, 3 pages), or type or paste the text. Three examples are available if you have no documents to hand.
+2. **Check the details**: PactCheck shows what it found as simple cards ("What is it about?", "Amount (₹)", "GST added on top / already included / not mentioned"). Each card shows the exact sentence it came from. Fix anything wrong and leave unknowns empty. Changes are marked as your corrections.
+3. **See your result**: a single clear headline ("You were charged ₹118.00 more than promised", "Your bill matches", or "We need a little more information"), Promised / Charged / Difference for each item, how it was worked out, what to check next, and a ready-to-copy message to customer care in English or Tamil. Nothing is sent for you.
+
+## Run it on Windows
 
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\Activate.ps1
-python -m streamlit run app.py
+.\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-Use the project virtual environment for the app and tests. If PowerShell blocks activation, run `.\.venv\Scripts\python.exe -m streamlit run app.py` directly. Stop the local server with Ctrl+C.
+Run it from this folder so `.streamlit/config.toml` (8 MB limit, theme) applies. Then open http://localhost:8501. The first photo takes a few extra seconds while the OCR model loads.
 
-## Tests
+## Optional: read photos with AWS Textract
+
+Local reading is the default and works offline. For handwritten slips and phone photos, switch on **Read photos with AWS Textract** on the first screen. It appears only when AWS credentials are set up on this computer (`%USERPROFILE%\.aws\credentials`, or environment variables). Textract only reads the text. It extracts the invoice items, GST and totals, and all the maths is still done by the Python checker. Text PDFs and typed text always stay on the computer. If AWS fails or the credentials expire, the app reads locally and says so. It doesn't use Bedrock or GPUs. The region is `AWS_REGION`, the profile's region, or `us-west-2`.
+
+When both documents show a grand total, the result headline is **bill total − quoted total**. The items underneath explain it, and any amount they don't explain is shown as "Not explained by any item".
+
+Photo cases with Textract (observed 21 Nov 2026): **7/7**. These are the furniture slip (+₹25,750, plus a repeated-GST-line warning), the TV estimate vs the Croma receipt (+₹9,000), and the five handwritten-style quotes. Run the opt-in check, which costs a few Textract pages:
+
+```powershell
+$env:PACTCHECK_AWS_TESTS = "1"; .\.venv\Scripts\python.exe -m pytest -q tests/test_aws_cases.py
+```
+
+## Tests and measurement
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pactcheck.benchmark
 ```
 
-The suite covers evidence intake, mocked OpenAI responses, Streamlit review and fallback, ten structured synthetic verifier cases, Phase 4 result sections, and a temporary SQLite save/reopen/delete flow. The suite requires no API key.
+- **150 tests pass, 8 skipped** (observed 21 Nov 2026; the 8 skipped call AWS Textract and pass with `PACTCHECK_AWS_TESTS=1`, also observed).
+- **Compare online** (Result page, `pactcheck/compare.py`): shows what you paid for the main billed product (GST included), with one-tap Amazon, Flipkart and Google Shopping searches. If you type a listing's price, Python says "Cheaper on <site> by ₹X (p%)" or "Good price: ₹X less than <site>". PactCheck does not fetch prices: shops have no free price feed, scraping breaks their terms, and items like sofas have no model number to match, so the user picks a listing that is the same product. Only the search words are sent, and only when the user taps a shop.
+- CGST and SGST printed on separate lines are added together (9% + 9% = 18%).
+- **Search words** for Compare online are cleaned for shop search: codes, amounts, GST words and OCR debris are dropped, `55"` becomes "55 inch", model codes split by OCR are rejoined ("UA 55C" → "UA55C"), at most 10 words. Tested on TVs, ACs, phones, fridges, sofas, jewellery and routers. Checked in the browser: with the cleaned words Flipkart lists Samsung 55-inch 4K TVs; with the raw OCR words it led with another brand.
+- **Leaving the page keeps the result**: some browsers (including the Claude app's browser pane) open shop links in the same tab. Each finished check is saved to this computer's temp folder (`pactcheck_cases`) under a random id in the address (`?case=…`), so Back restores the result. Files are deleted on "New check" and after a day; nothing is uploaded. Checked in the browser: Result → Amazon → Back showed the same result.
+- **Chat screenshots** (WhatsApp/SMS): wrapped lines are joined into one line per message, the phone status bar is dropped, a price sentence without a product ("The rough estimate is around ₹42,500") takes the product from the sentence before, and "FREE wall mount and FREE installation" gives two promises. Regression: `tests/test_tv_chat.py` (TV matches ₹42,500; wall mount +₹1,416 and installation +₹1,770 = ₹3,186), local and AWS.
+- **165 tests pass, 9 skipped** (observed 21 Nov 2026, latest run); the 9 AWS tests also pass with `PACTCHECK_AWS_TESTS=1`.
+- **The headline answer** ("Were you overcharged?") lives in `pactcheck/summary.py` and is tested on its own. When both documents show a grand total it always states the money difference; "Can't tell yet" appears only when there are no totals to compare. If every price matches and the gap is GST the quote never mentioned, it says so (restaurant note ₹410 vs bill ₹430.50 with 5% GST: "You paid ₹20.50 more than quoted").
+- Earlier suite notes: They cover the verifier rules, the ten labelled synthetic cases T01–T10, OCR-style text, receipt formats, file rejection, and two real photos (`tests/data`): a handwritten shop estimate (TV ₹42,000 incl. GST plus a free soundbar, bracket and installation) and a printed itemised receipt (₹51,000). They are read as overcharged by ₹9,000 (TV +₹3,500, soundbar +₹3,500, bracket +₹1,200, installation +₹800). Address, GSTIN, invoice number, date and payment lines are ignored.
+- **Itemised PDF quotes vs invoices:** tables are read cell by cell. Each quoted item is paired with its billed item, GST is worked out from the document totals, and billed items that the quote never listed are flagged as extra charges. Quantity, unit rate, brand, material grade and IS standard changes are shown as differences.
+- **Cross-domain cases: 5/5** (`python -m pactcheck.domain_cases`): SaaS seats (+₹1,47,500), car on-road price (+₹71,500), modular kitchen (+₹14,750 plus Blum→Hettich and BWP→MR downgrades), hotel banquet (+₹99,120), diagnostics (+₹2,250). Each quote checked against itself gives no overcharge (false-alarm guard).
+- **Retail quotation cases: 5/5** (`python -m pactcheck.five_cases`).
+- **Local reader benchmark: 10/10** labelled cases correct end to end (text → reader → verifier).
+- Tested in the browser: an offer screenshot and a receipt screenshot (PNG) were read by OCR in about 7 seconds and gave the correct ₹49.00 result. A scanned, slightly tilted PDF bill gave the correct ₹118.00 result (tested in Python). Editing an amount recalculated the result and showed the correction. The layout was checked at phone width (375 px).
 
-## Evidence intake
+## How the checking works
 
-Paste an offer and bill or select one PDF, PNG, or JPEG for each. A nonblank pasted excerpt takes precedence over an upload for that item. Files are limited to 8 MiB each, PDFs to three pages, and text to 20,000 characters per evidence item. Images must be under 20 megapixels and are scaled to fit within 1,600 pixels per side.
+- One promise is compared with one bill line for the same item. Empty means unknown, never zero.
+- No default GST rate. A rate is used only when the offer or the bill states it.
+- Monthly prices need one full calendar-month bill. There's no proration or splitting of combined months.
+- If the offer doesn't say whether the price includes GST, PactCheck won't claim a GST overcharge.
+- Conflicting promises, missing activation or order dates, and unclear GST give "We need a little more information", plus what to check.
+- Money uses `Decimal`, two decimals, `ROUND_HALF_UP`, with tax rounded per line.
 
-Select the consent checkbox before using **Extract with OpenAI**, or select **Enter manually** to fill the review fields locally. If a scan fails or a quote cannot be verified, paste the relevant text and prepare the review again. A PDF that needs vision for any page is conservatively treated as image-derived for source verification.
+## Limits
 
-Startup and manual entry require no credentials. For live extraction, set `OPENAI_API_KEY` in the server environment or local Streamlit secrets. `OPENAI_MODEL` defaults to GPT-4.1 mini, which supports image inputs and Structured Outputs according to the model documentation. Account access and live extraction accuracy are unverified. [OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-4.1-mini)
-
-The following standalone smoke test can incur API charges. Run it only with explicit authorization. It uses synthetic evidence and is excluded from pytest.
-
-```powershell
-python -m scripts.smoke_extraction --allow-paid-api-call
-```
-
-## Review and verification
-
-Review the editable promises and outcome lines, then select **Verify with Python**. After the first verification, valid field edits recalculate the results. Changes show the original and corrected values separately from the source excerpt. Changing source text or an upload clears the review so results stay tied to the selected evidence.
-
-In manual review, use **Add another promise** for competing offers or separate commitments on the same evidence. Refreshing or closing the browser can clear the unsaved case.
-
-Select **Broadband mismatch**, **Broadband valid bill**, or **Shopping delivery fee** to load a labelled offline fixture, then select **Verify with Python**. The supported differences are ₹118.00, ₹0.00, and ₹49.00 respectively. **New check** clears the current active case.
-
-- The verifier compares INR amounts on one matching line per promise. Monthly pricing requires a full calendar month. Proration, combined periods, ambiguous eligibility, and overlapping conflicting offers require review.
-- Amounts and line taxes round independently to two decimal places using `ROUND_HALF_UP`. The verifier calculates a tax-inclusive difference only when the evidence supports both totals. An equal before-tax amount can match on the base price alone.
-- Source excerpts are checked against retained text. Image-derived excerpts are labelled and require review. A verified excerpt confirms that the text is present. The review step is still needed to confirm that normalized values reflect what the source says.
-
-Open **Promise ledger** and **Evidence timeline** below the results. The timeline shows reported issue dates and documented activation or order dates. Missing dates stay unknown. **Support draft** generates local English or Tamil text from the current findings. Edit it in the text box and use the copy icon on the preview below. A change to the findings can regenerate the draft.
-
-The expected charge schedule shows the first three months only. It requires documented first-of-month activation, promotion terms, and a comparable full billing cycle. It uses a rate explicitly applicable to the relevant offer period. When a documented regular price has no applicable rate, only its before-tax amount is shown.
-
-## Optional local demo storage
-
-The default is session-only. For a single-user local demo, start the server with an explicit loopback address:
-
-```powershell
-$env:PACTCHECK_LOCAL_STORAGE = "1"
-python -m streamlit run app.py --server.address=127.0.0.1
-```
-
-After verifying a synthetic case, select **Save demo locally**. Use **Saved local demos** to reopen or delete it. The ignored `pactcheck_demo.sqlite3` file stores the fixture identifier and supported typed edits. Evidence, uploads, free-text edits, and drafts are kept out of SQLite. For shared deployment, leave `PACTCHECK_LOCAL_STORAGE` unset.
-
-## Paired baseline evaluation
-
-Check the measurement status without contacting OpenAI.
-
-```powershell
-python -m pactcheck.evaluation
-```
-
-To run the live benchmark with explicit authorization, set `OPENAI_API_KEY` and optionally pin `OPENAI_MODEL` to a specific model snapshot, then run:
-
-```powershell
-python -m pactcheck.evaluation --allow-paid-api-call
-```
-
-The live run makes 20 model requests plus up to one SDK retry per request. Both arms receive identical raw case evidence and the same configured model. The comparator prompts one direct verdict. PactCheck extracts and verifies with Python using those same inputs. The expected labels stay local and neither arm receives human corrections.
-
-The report records each arm's verdicts, false mismatch accusations, unsupported deltas, missing supported deltas, traceable excerpts, failed case attempts, and mean processing time. Numeric scoring compares structured deltas and their bases. Explanations are retained for review. A PactCheck case uses its strongest finding status and scores numeric claims for that status. Independent findings remain inspectable in the report.
-
-Each live run produces a separate timestamped JSON file under the ignored `evaluation_runs/` folder, with the prompts, schemas, configured model, fixed inputs, expected labels, and a protocol hash. A run with case failures still writes its report and exits with a nonzero code. Offline verifier tests and mocked benchmark tests measure separate behavior from the live baseline.
-
-## Submission materials
-
-- [Five-slide outline](SUBMISSION_SLIDES.md)
-- [Local recording checklist and 115-second script](DEMO_RECORDING.md)
-
-Release check on 21 November 2026 · **114 automated tests passed**, including **10/10 offline verifier cases**. Local Streamlit startup returned HTTP 200. Live extraction accuracy and the paired baseline remain unmeasured.
-
+- The reader recognises common broadband and shopping wording (English with some Tanglish/Tamil words). Unusual layouts may need more fixing in step 2. Handwriting and Tamil script text in images are not read reliably.
+- Results are guidance, not legal advice. A difference may be a billing mistake.
+- Everything is held in the browser session only and nothing is saved to disk. Example data is made up and labelled.
+- The Tamil message text should be reviewed by a native speaker.

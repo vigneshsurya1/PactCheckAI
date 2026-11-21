@@ -1,98 +1,134 @@
-"""Build editable support drafts from Python findings."""
+"""Editable support drafts built only from verified findings. Nothing is sent anywhere.
 
-from typing import Literal
+Wording rules: polite, conditional, no legal threats, no refund promises, no amount that
+the verifier did not calculate.
+"""
 
-from pactcheck.case_results import LedgerEntry
-from pactcheck.schemas import ActionDraft
-from pactcheck.verification import grounded
+from __future__ import annotations
 
+from .schemas import CaseFacts, Finding
+from .verification import rupees
 
-Language = Literal["en", "ta"]
+ITEMS = {
+    "en": {"plan": "Plan charge", "installation": "Installation fee", "delivery": "Delivery fee",
+           "discount": "Discount", "product": "Product price", "other": "Charge"},
+    # "கட்டணம்" (charge) is used for bill lines; "வரி" is kept for tax only, because it also
+    # means "line" in Tamil and would be ambiguous.
+    "ta": {"plan": "திட்டக் கட்டணம்", "installation": "நிறுவல் கட்டணம்", "delivery": "டெலிவரி கட்டணம்",
+           "discount": "தள்ளுபடி", "product": "பொருளின் விலை", "other": "கட்டணம்"},
+}
 
-LABELS = {
+BASIS = {
+    "en": {"tax_inclusive": "including tax", "before_tax": "before tax", "discount": "", "as_printed": "", None: ""},
+    "ta": {"tax_inclusive": "ஜிஎஸ்டி உட்பட", "before_tax": "வரிக்கு முந்தைய தொகை", "discount": "", "as_printed": "", None: ""},
+}
+
+QUESTIONS = {
     "en": {
-        "plan": "Broadband plan", "installation": "Installation fee", "delivery": "Delivery fee",
-        "discount": "Product discount", "other": "Charge under review",
-        "gross": "including tax", "base": "before tax", "discount_basis": "on the product subtotal",
+        "activation_date": "Could you confirm the date my service was activated?",
+        "tax_basis": "Could you confirm whether the offered price includes GST?",
+        "tax_rate": "Could you confirm the tax rate that applies to this charge?",
+        "conflict": "I received two different written offers for this charge. Could you confirm which offer applies to my account?",
+        "combined_period": "Could you share a month-by-month breakdown of this combined charge?",
+        "partial_period": "Could you explain how this charge was calculated for a partial billing period?",
+        "billing_period": "Could you confirm the billing period for this charge?",
+        "order_date": "Could you confirm the order date so the offer's validity can be checked?",
+        "observed_amount": "Could you confirm the amount billed for this charge?",
+        "promised_amount": "Could you confirm the price that was offered for this charge?",
+        "subtotal": "Could you confirm the product subtotal used for this order?",
+        "line_match": "Could you clarify which bill line corresponds to this offer?",
+        "currency": "Could you confirm the currency of this charge?",
+        "unsupported": "Could you clarify how this promise is reflected on my bill?",
     },
     "ta": {
-        "plan": "இணையத் திட்டம்", "installation": "நிறுவல் கட்டணம்", "delivery": "விநியோகக் கட்டணம்",
-        "discount": "பொருள் தள்ளுபடி", "other": "பரிசீலனையில் உள்ள கட்டணம்",
-        "gross": "வரியுடன்", "base": "வரிக்கு முன்", "discount_basis": "பொருட்களின் கூட்டுத்தொகையில்",
+        "activation_date": "எனது சேவை செயல்படுத்தப்பட்ட தேதியை உறுதிப்படுத்த முடியுமா?",
+        "tax_basis": "சலுகையில் சொல்லப்பட்ட விலையில் ஜிஎஸ்டி சேர்க்கப்பட்டுள்ளதா என்பதை உறுதிப்படுத்த முடியுமா?",
+        "tax_rate": "இந்தக் கட்டணத்திற்குப் பொருந்தும் வரி விகிதத்தை உறுதிப்படுத்த முடியுமா?",
+        "conflict": "இந்தக் கட்டணத்திற்கு இரண்டு வெவ்வேறு எழுத்துப்பூர்வச் சலுகைகள் கிடைத்தன. எனது கணக்கிற்கு எந்தச் சலுகை பொருந்தும் என்பதை உறுதிப்படுத்த முடியுமா?",
+        "combined_period": "இந்த ஒருங்கிணைந்த கட்டணத்தை மாதவாரியாகப் பிரித்துக் காட்ட முடியுமா?",
+        "partial_period": "பகுதி பில்லிங் காலத்திற்கு இந்தக் கட்டணம் எப்படிக் கணக்கிடப்பட்டது என்பதை விளக்க முடியுமா?",
+        "billing_period": "இந்தக் கட்டணத்தின் பில்லிங் காலத்தை உறுதிப்படுத்த முடியுமா?",
+        "order_date": "சலுகை பொருந்துமா எனச் சரிபார்க்க, ஆர்டர் தேதியை உறுதிப்படுத்த முடியுமா?",
+        "observed_amount": "இந்தக் கட்டணத்திற்கு வசூலிக்கப்பட்ட தொகையை உறுதிப்படுத்த முடியுமா?",
+        "promised_amount": "இந்தக் கட்டணத்திற்குச் சலுகையில் சொல்லப்பட்ட விலையை உறுதிப்படுத்த முடியுமா?",
+        "subtotal": "இந்த ஆர்டரின் பொருள் மொத்தத் தொகையை உறுதிப்படுத்த முடியுமா?",
+        "line_match": "இந்தச் சலுகை பில்லில் எந்தக் கட்டணத்துடன் தொடர்புடையது என்பதைத் தெளிவுபடுத்த முடியுமா?",
+        "currency": "இந்தக் கட்டணத்தின் நாணயத்தை உறுதிப்படுத்த முடியுமா?",
+        "unsupported": "இந்த வாக்குறுதி எனது பில்லில் எப்படிப் பிரதிபலிக்கிறது என்பதைத் தெளிவுபடுத்த முடியுமா?",
+    },
+}
+
+TEXT = {
+    "en": {
+        "hello": "Hello,",
+        "intro": "My bill doesn't match your offer. Please check:",
+        "intro_review": "I need a few details about my bill:",
+        "mismatch": "{heading}: offered {expected}{basis}, billed {observed} ({delta} {word}).",
+        "discount": "{heading}: offered {expected} off, got {observed} off ({delta} short).",
+        "free": "{heading}: offered free, billed {observed}.",
+        "feature": "{heading}: offered {promised}, billed {billed}.",
+        "extra": "{heading}: not in the offer, billed {observed}.",
+        "more": "extra", "less": "less",
+        "close": "Please correct the bill. Thank you.",
+        "none": "My bill matches your offer. Thank you.",
+        "thanks": "Thank you.",
+    },
+    "ta": {
+        "hello": "வணக்கம்,",
+        "intro": "எனது பில் உங்கள் சலுகையுடன் பொருந்தவில்லை. தயவுசெய்து சரிபார்க்கவும்:",
+        "intro_review": "எனது பில் தொடர்பாக சில விவரங்கள் தேவை:",
+        "mismatch": "{heading}: சலுகை {expected}{basis}, பில் {observed} ({delta} {word}).",
+        "discount": "{heading}: சலுகை {expected} தள்ளுபடி, கிடைத்தது {observed} ({delta} குறைவு).",
+        "free": "{heading}: சலுகையில் இலவசம், பில்லில் {observed}.",
+        "feature": "{heading}: சலுகையில் {promised}, பில்லில் {billed}.",
+        "extra": "{heading}: சலுகையில் இல்லை, பில்லில் {observed}.",
+        "more": "கூடுதல்", "less": "குறைவு",
+        "close": "பில்லைச் சரிசெய்து தரவும். நன்றி.",
+        "none": "எனது பில் உங்கள் சலுகையுடன் பொருந்துகிறது. நன்றி.",
+        "thanks": "நன்றி.",
     },
 }
 
 
-def _line(entry: LedgerEntry, language: Language) -> str:
-    finding = entry.finding
-    labels = LABELS[language]
-    label = labels[entry.promise.target] if entry.promise.target in {"plan", "installation", "delivery", "discount"} else labels["other"]
-    if finding.verdict == "not_yet_verifiable":
-        detail = (
-            "Could you share the relevant record when it is available?"
-            if language == "en" else
-            "சம்பந்தப்பட்ட ஆவணம் கிடைக்கும்போது அதைப் பகிர முடியுமா?"
-        )
-    elif finding.verdict == "needs_review" or not grounded(finding.source_refs):
-        if "activation_date" in finding.missing_fields:
-            detail = (
-                "Could you confirm the service activation date?"
-                if language == "en" else
-                "சேவை செயல்படுத்தப்பட்ட தேதியை உறுதிப்படுத்த முடியுமா?"
-            )
+def build_draft(facts: CaseFacts, findings: list[Finding], language: str) -> str:
+    """A short message listing only what needs action. Nothing is sent anywhere."""
+    text = TEXT[language]
+    promises = {c.promise_id: c for c in facts.commitments}
+    lines: list[str] = []
+    mismatch = False
+    for finding in findings:
+        promise = promises.get(finding.promise_id)
+        if finding.charge_only:
+            mismatch = True
+            lines.append("• " + text["extra"].format(heading=finding.label, observed=rupees(finding.observed)))
+            continue
+        if promise is None:
+            continue
+        heading = (promise.description if (promise.item in ("product", "other") or promise.detail) and promise.description
+                   else ITEMS[language][promise.item])
+        for diff in finding.feature_diffs:
+            mismatch = True
+            lines.append("• " + text["feature"].format(heading=heading, promised=diff.promised, billed=diff.billed))
+        if finding.verdict not in ("potential_mismatch", "needs_review"):
+            continue
+        if finding.verdict == "needs_review":
+            lines.append(f"• {heading}: " + QUESTIONS[language].get(finding.question or "", QUESTIONS[language]["unsupported"]))
+            continue
+        mismatch = True
+        if promise.kind == "waived_fee":
+            lines.append("• " + text["free"].format(heading=heading, observed=rupees(finding.observed)))
+        elif finding.delta_basis == "discount":
+            lines.append("• " + text["discount"].format(heading=heading, expected=rupees(finding.expected),
+                                                        observed=rupees(finding.observed), delta=rupees(abs(finding.delta))))
         else:
-            detail = (
-                "Could you clarify which terms and charges apply to this item?"
-                if language == "en" else
-                "இந்த உருப்படிக்கு எந்தச் சலுகை விதிகளும் கட்டணங்களும் பொருந்தும் என்பதைத் தெளிவுபடுத்த முடியுமா?"
-            )
-    elif finding.verdict == "matched":
-        detail = (
-            "The comparable amounts in the written offer and bill agree."
-            if language == "en" else
-            "எழுத்துப்பூர்வச் சலுகையிலும் ரசீதிலும் ஒப்பிடக்கூடிய தொகை பொருந்துகிறது."
-        )
-    elif (
-        finding.comparison_basis is not None and finding.delta is not None
-        and finding.expected_amount is not None and finding.observed_amount is not None
-    ):
-        detail = _difference(entry, language)
-    else:
-        detail = (
-            "Could you compare this line with the written offer and correct it if needed?"
-            if language == "en" else
-            "இந்த வரியை எழுத்துப்பூர்வச் சலுகையுடன் ஒப்பிட்டுத் தேவைப்பட்டால் திருத்த முடியுமா?"
-        )
-    return f"{label}\n{detail}"
-
-
-def _difference(entry: LedgerEntry, language: Language) -> str:
-    finding = entry.finding
-    labels = LABELS[language]
-    basis = labels["discount_basis" if finding.comparison_basis == "discount" else finding.comparison_basis]
-    expected = f"₹{finding.expected_amount:,.2f}"
-    observed = f"₹{finding.observed_amount:,.2f}"
-    difference = f"₹{finding.delta.copy_abs():,.2f}"
-    if language == "en":
-        detail = (
-            f"Based on the written offer and the corresponding line on the bill, I expected "
-            f"{expected} {basis} and the bill shows {observed}, a difference of {difference}. "
-            "Could you review this line and correct it if needed?"
-        )
-    else:
-        detail = (
-            f"எழுத்துப்பூர்வச் சலுகையையும் ரசீதிலுள்ள சம்பந்தப்பட்ட வரியையும் ஒப்பிட்டபோது, "
-            f"{basis} எதிர்பார்த்த தொகை {expected}; ரசீதில் {observed} உள்ளது. வேறுபாடு {difference}. "
-            "இந்த வரியைச் சரிபார்த்து, தேவைப்பட்டால் திருத்த முடியுமா?"
-        )
-    return detail
-
-
-def support_draft(case_id: str, ledger: tuple[LedgerEntry, ...], language: Language) -> ActionDraft:
-    opening, closing = ("Hello,", "Thank you.") if language == "en" else ("வணக்கம்,", "நன்றி.")
-    supported = tuple(entry for entry in ledger if entry.case_id == case_id)
-    text = "\n\n".join((opening, *(_line(entry, language) for entry in supported), closing))
-    return ActionDraft(
-        case_id=case_id, language=language, text=text,
-        source_findings=tuple(entry.finding for entry in supported),
-    )
+            basis = BASIS[language][finding.delta_basis] if finding.delta_basis == "before_tax" else ""
+            lines.append("• " + text["mismatch"].format(
+                heading=heading, expected=rupees(finding.expected), basis=f" {basis}" if basis else "",
+                observed=rupees(finding.observed), delta=rupees(abs(finding.delta)),  # type: ignore[arg-type]
+                word=text["more"] if finding.delta > 0 else text["less"]))  # type: ignore[operator]
+    lines = list(dict.fromkeys(lines))  # the same question once
+    if not lines:
+        return text["hello"] + "\n\n" + text["none"]
+    intro = text["intro"] if mismatch else text["intro_review"]
+    body = intro + "\n" + "\n".join(lines)
+    return "\n\n".join([text["hello"], body, text["close"] if mismatch else text["thanks"]])

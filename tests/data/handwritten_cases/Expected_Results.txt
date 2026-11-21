@@ -1,0 +1,11 @@
+PactCheck AI - handwritten-style quotation and typed invoice tests
+For each case, upload Handwritten_Quotation.png as the salesperson promise and Typed_Invoice.png as the invoice.
+All sellers, products and orders are fictional. The quotation is a digitally rendered handwriting sample.
+
+Case 01 | MD-6101 | Unit price increased | Quoted INR 2,399.00 | Billed INR 2,699.00 | Expected difference INR 300.00
+Case 02 | MD-6102 | Promised discount omitted | Quoted INR 5,500.00 | Billed INR 6,250.00 | Expected difference INR 750.00
+Case 03 | MD-6103 | Free delivery billed | Quoted INR 3,150.00 | Billed INR 3,349.00 | Expected difference INR 199.00
+Case 04 | MD-6104 | GST added to a tax-inclusive quote | Quoted INR 4,720.00 | Billed INR 5,569.60 | Expected difference INR 849.60
+Case 05 | MD-6105 | An extra unit was billed | Quoted INR 1,299.00 | Billed INR 2,598.00 | Expected difference INR 1,299.00
+
+These expected differences describe the documents. They are not measured OCR results. The current offline extractor recognizes limited English broadband field patterns and may not automatically structure retail or handwritten evidence. If needed, paste a transcription of each image, select Check, and enter the comparison fields under See details > Fix a reading.

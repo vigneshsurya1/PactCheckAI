@@ -1,180 +1,150 @@
-"""Validated records shared by extraction, review, and verification."""
+"""Typed data contracts shared by extraction, verification and the UI.
 
-from datetime import date, datetime
+Money is always ``Decimal`` and ``None`` always means *unknown*, never zero.
+"""
+
+from __future__ import annotations
+
+from datetime import date
 from decimal import Decimal
-import re
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, model_validator
-from pydantic.types import StringConstraints
+from pydantic import BaseModel, Field
 
-
-NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Verdict = Literal["matched", "potential_mismatch", "needs_review", "not_yet_verifiable"]
 TaxMode = Literal["inclusive", "exclusive", "unknown"]
-Unit = Literal["monthly", "once"]
-PromiseKind = Literal[
-    "fixed_price", "promotional_price", "absolute_discount", "waived_fee",
-    "cashback", "service_benefit", "other",
+Unit = Literal["monthly", "once", "order", "unknown"]
+Item = Literal["plan", "installation", "delivery", "discount", "product", "other"]
+CommitmentKind = Literal[
+    "fixed_price",
+    "promotional_price",
+    "absolute_discount",
+    "waived_fee",
+    "cashback",
+    "service_benefit",
+    "other",
 ]
-DiscountBasis = Literal["product_subtotal"]
-ComparisonBasis = Literal["base", "gross", "discount"]
+VERIFIED_KINDS = ("fixed_price", "promotional_price", "absolute_discount", "waived_fee")
+SourceStatus = Literal["verified", "unverified", "image_derived", "user_entered"]
+
+VERDICT_LABELS = {
+    "matched": "Matched",
+    "potential_mismatch": "Potential mismatch",
+    "needs_review": "Needs review",
+    "not_yet_verifiable": "Not yet verifiable",
+}
 
 
-def require_decimal_input(value: object) -> object:
-    if isinstance(value, bool) or not isinstance(value, (int, str, Decimal)):
-        raise ValueError("Use a decimal string, Decimal, or integer for amounts and rates")
-    return value
+class SourceRef(BaseModel):
+    """A quote from the evidence that supports a record."""
+
+    evidence: Literal["offer", "outcome"]
+    excerpt: str
+    status: SourceStatus = "unverified"
 
 
-def normalize_currency(value: object) -> str:
-    if not isinstance(value, str):
-        raise ValueError("Use a three-letter currency code or the rupee symbol")
-    code = value.strip().upper()
-    if code == "₹":
-        return "INR"
-    if not re.fullmatch(r"[A-Z]{3}", code):
-        raise ValueError("Use a three-letter currency code or the rupee symbol")
-    return code
+class Correction(BaseModel):
+    """A field the user changed during review. Never shown as a source quote."""
 
-
-Currency = Annotated[str, BeforeValidator(normalize_currency)]
-Amount = Annotated[
-    Decimal, Field(ge=0, max_digits=16, decimal_places=6, allow_inf_nan=False),
-    BeforeValidator(require_decimal_input),
-]
-TaxRate = Annotated[Amount, Field(le=100)]
-
-
-class Record(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-class Case(Record):
-    case_id: NonEmpty
-    category: NonEmpty | None = None
-    label: NonEmpty
-    mode: Literal["live", "demo"]
-    status: Literal["draft", "reviewed", "verified"] = "draft"
-    created_at: datetime
-    updated_at: datetime | None = None
-
-
-class Correction(Record):
-    """A revision record. Decimal values are recorded as decimal strings."""
-
+    field: str
+    original: str | None
+    corrected: str | None
     provenance: Literal["user_corrected"] = "user_corrected"
-    field: NonEmpty
-    original_value: JsonValue
-    corrected_value: JsonValue
 
 
-class Evidence(Record):
-    evidence_id: NonEmpty
-    case_id: NonEmpty
-    kind: Literal["text", "image", "pdf"]
-    source_filename: NonEmpty | None = None
-    raw_text: str | None = None
-    extracted_text: str | None = None
-    ingested_at: datetime | None = None
-    source_reported_at: datetime | None = None
-    source_reported_date: date | None = None
-    provenance: Literal["original", "image_derived"] = "original"
-    corrections: tuple[Correction, ...] = ()
-
-
-class SourceRef(Record):
-    evidence_id: NonEmpty
-    excerpt: Annotated[str, Field(min_length=1)]
-    status: Literal["unverified", "verified_text", "image_derived"] = "unverified"
-
-
-class ChargeTerms(Record):
-    case_id: NonEmpty
-    target: NonEmpty | None = None
-    amount: Amount | None = None
-    currency: Currency | None = None
-    unit: Unit | None = None
+class Commitment(BaseModel):
+    promise_id: str
+    kind: CommitmentKind
+    description: str = ""
+    item: Item = "other"
+    amount: Decimal | None = None
+    currency: str = "INR"
+    unit: Unit = "unknown"
     tax_mode: TaxMode = "unknown"
-    tax_rate: TaxRate | None = None  # Percentage applicable to this line.
-    discount_basis: DiscountBasis | None = None
-    conditions: tuple[NonEmpty, ...] = ()  # Conditions outside the typed rules.
-    source_refs: tuple[SourceRef, ...] = ()
-    corrections: tuple[Correction, ...] = ()
-
-
-class Commitment(ChargeTerms):
-    promise_id: NonEmpty
-    kind: PromiseKind
-    description: NonEmpty
-    effective_start: date | None = None
-    effective_end: date | None = None  # Inclusive.
-    date_basis: Literal["order", "service"] | None = None
+    tax_rate: Decimal | None = None  # percent, only when the offer states it
+    # Validity window: either relative to activation, or absolute dates (inclusive).
+    relative_to_activation: bool = False
     activation_date: date | None = None
-    duration_months: Annotated[int, Field(strict=True, gt=0, le=120)] | None = None
-    # The regular price uses the same tax basis, with its own stated start and rate.
-    post_promo_amount: Amount | None = None
-    post_promo_start: date | None = None
-    post_promo_tax_rate: TaxRate | None = None
-    minimum_subtotal: Amount | None = None
-    outcome_due_date: date | None = None
-
-    @model_validator(mode="after")
-    def validate_terms(self):
-        if self.effective_start and self.effective_end and self.effective_start > self.effective_end:
-            raise ValueError("Effective start must be on or before effective end")
-        if self.kind == "waived_fee" and self.amount not in (None, Decimal(0)):
-            raise ValueError("A waived fee must have zero or unspecified amount")
-        return self
+    start_offset_months: int | None = None
+    duration_months: int | None = None
+    effective_start: date | None = None
+    effective_end: date | None = None
+    min_subtotal: Decimal | None = None  # discount eligibility threshold
+    offer_date: date | None = None  # when the promise was made
+    quantity: Decimal | None = None  # itemised quotes: quantity and unit rate of the line
+    unit_rate: Decimal | None = None
+    detail: str = ""  # full description text (specs, brand, grade)
+    charge_ref: str | None = None  # the bill line this promise was paired with
+    sources: list[SourceRef] = Field(default_factory=list)
+    corrections: list[Correction] = Field(default_factory=list)
 
 
-class ObservedCharge(ChargeTerms):
-    item_id: NonEmpty
-    tax_amount: Amount | None = None  # Tax for this line only, never the invoice's total tax.
+class ObservedCharge(BaseModel):
+    item_id: str
+    item: Item = "other"
+    description: str = ""
+    amount: Decimal | None = None  # the line amount as printed
+    currency: str = "INR"
+    tax_mode: TaxMode = "unknown"  # does `amount` include tax?
+    tax_rate: Decimal | None = None
+    tax_amount: Decimal | None = None
     period_start: date | None = None
-    period_end: date | None = None  # Inclusive.
+    period_end: date | None = None
     order_date: date | None = None
-    service_date: date | None = None
-    product_subtotal: Amount | None = None  # In the line currency, before the discount.
-    prorated: bool | None = None
-
-    @model_validator(mode="after")
-    def validate_period(self):
-        if self.period_start and self.period_end and self.period_start > self.period_end:
-            raise ValueError("Billing period start must be on or before its end")
-        return self
+    product_subtotal: Decimal | None = None
+    combined_periods: bool = False  # one line covering several billing periods
+    quantity: Decimal | None = None
+    unit_rate: Decimal | None = None
+    detail: str = ""
+    sources: list[SourceRef] = Field(default_factory=list)
+    corrections: list[Correction] = Field(default_factory=list)
 
 
-class Finding(Record):
-    case_id: NonEmpty
-    promise_id: NonEmpty
-    observed_item_id: NonEmpty | None = None
+class FeatureDiff(BaseModel):
+    """A product feature written differently on the promise and the bill, e.g. dual band vs single band."""
+
+    feature: str
+    promised: str
+    billed: str
+
+
+class Finding(BaseModel):
+    promise_id: str
+    observed_item_id: str | None = None
     verdict: Verdict
-    explanation: NonEmpty
-    missing_fields: tuple[str, ...] = ()
-    source_refs: tuple[SourceRef, ...] = ()
-    corrections: tuple[Correction, ...] = ()
-    currency: Currency | None = None
-    comparison_basis: ComparisonBasis | None = None
-    expected_amount: Decimal | None = None
-    observed_amount: Decimal | None = None
-    # For discounts, a positive delta means less discount was applied than promised.
-    # For charges, a positive delta means the observed charge was higher.
-    delta: Decimal | None = None
+    explanation: str
+    question: str | None = None  # code for the clarifying question to ask
+    expected: Decimal | None = None
+    observed: Decimal | None = None
+    delta: Decimal | None = None  # observed - expected (discounts: owed - applied)
+    delta_basis: Literal["tax_inclusive", "before_tax", "discount", "as_printed"] | None = None
     base_delta: Decimal | None = None
     tax_delta: Decimal | None = None
+    breakdown: list[str] = Field(default_factory=list)
+    missing: list[str] = Field(default_factory=list)
+    uses_corrections: bool = False
+    charge_only: bool = False  # a billed item that the itemised offer never mentioned
+    label: str = ""  # name to show for a charge_only finding
+    feature_diffs: list[FeatureDiff] = Field(default_factory=list)
 
 
-class CaseEvent(Record):
-    case_id: NonEmpty
-    event_type: Literal["offer", "activation", "order", "invoice", "analysis"]
-    event_date: date | None = None
-    evidence_id: NonEmpty | None = None
-    narrative: NonEmpty
+class CaseFacts(BaseModel):
+    """Everything verification needs, after review."""
+
+    commitments: list[Commitment] = Field(default_factory=list)
+    charges: list[ObservedCharge] = Field(default_factory=list)
+    offer_date: date | None = None
+    bill_date: date | None = None
+    itemised_offer: bool = False
+    offer_total: Decimal | None = None  # grand totals printed on itemised documents
+    bill_total: Decimal | None = None  # the offer lists every item, so unlisted bill lines are extra charges
+    notes: list[str] = Field(default_factory=list)
 
 
-class ActionDraft(Record):
-    case_id: NonEmpty
-    language: Literal["en", "ta"]
-    text: str
-    source_findings: tuple[Finding, ...] = ()
+def case_verdict(findings: list[Finding]) -> Verdict:
+    """Strongest finding wins: mismatch > review > matched > not yet verifiable."""
+    order = ["potential_mismatch", "needs_review", "matched", "not_yet_verifiable"]
+    for verdict in order:
+        if any(f.verdict == verdict for f in findings):
+            return verdict  # type: ignore[return-value]
+    return "not_yet_verifiable"

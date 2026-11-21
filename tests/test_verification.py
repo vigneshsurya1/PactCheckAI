@@ -1,298 +1,196 @@
-"""Structured synthetic fixtures from TEST_MATRIX_AND_DEMO.md."""
-
 from datetime import date
-from decimal import Decimal, localcontext
+from decimal import Decimal as D
 
 import pytest
-from pydantic import ValidationError
 
-from pactcheck.schemas import Commitment, Correction, Evidence, ObservedCharge, SourceRef
-from pactcheck.verification import verify_commitments
-
-
-NOV1 = date(2026, 11, 1)
-NOV30 = date(2026, 11, 30)
-NOV25 = date(2026, 11, 25)
+from pactcheck.fixtures import CASES, load
+from pactcheck.schemas import CaseFacts, Commitment, ObservedCharge, case_verdict
+from pactcheck.verification import add_months, line_tax, money, verify
 
 
-def make_case(offer, bill, promise_fields, charge_fields, *, target="plan", unit="monthly"):
-    evidence = [
-        Evidence(evidence_id="offer", case_id="synthetic", kind="text", raw_text=offer),
-        Evidence(evidence_id="bill", case_id="synthetic", kind="text", raw_text=bill),
-    ]
-    promise = Commitment.model_validate({
-        "promise_id": "p", "case_id": "synthetic", "kind": "fixed_price",
-        "description": "Synthetic promise", "target": target, "unit": unit,
-        "currency": "₹", "source_refs": [SourceRef(evidence_id="offer", excerpt=offer)],
-        **promise_fields,
-    })
-    charge = ObservedCharge.model_validate({
-        "item_id": "c", "case_id": "synthetic", "target": target, "unit": unit,
-        "currency": "INR", "source_refs": [SourceRef(evidence_id="bill", excerpt=bill)],
-        **charge_fields,
-    })
-    return [promise], [charge], evidence
+@pytest.mark.parametrize("case_id", sorted(CASES))
+def test_labelled_case_verdict_and_delta(case_id):
+    case = load(case_id)
+    findings = verify(case.facts)
+    assert case_verdict(findings) == case.expected_verdict
+    deltas = [f.delta for f in findings if f.verdict == case.expected_verdict]
+    if case.expected_delta is None:
+        assert all(f.delta is None for f in findings if f.verdict == "needs_review")
+    else:
+        assert case.expected_delta in deltas
 
 
-@pytest.fixture
-def synthetic_cases():
-    cases = {}
-    nov_period = {"period_start": NOV1, "period_end": NOV30}
-    cases["T01"] = make_case(
-        "Sir 499 mattum + GST first 3 months. Installation free. Active from 1 Nov 2026.",
-        "Invoice: service period 1–30 Nov 2026. Monthly plan ₹599 before GST. GST on plan 18%, ₹107.82. No installation charge. Total ₹706.82.",
-        {"kind": "promotional_price", "amount": "499", "tax_mode": "exclusive",
-         "activation_date": NOV1, "duration_months": 3},
-        {"amount": "599", "tax_mode": "exclusive", "tax_rate": "18", "tax_amount": "107.82", **nov_period},
+def test_ten_labelled_cases_exist():
+    assert sorted(CASES) == [f"T{n:02d}" for n in range(1, 11)]
+
+
+def test_t01_breakdown_is_base_plus_tax():
+    plan = verify(load("T01").facts)[0]
+    assert (plan.expected, plan.observed) == (D("588.82"), D("706.82"))
+    assert (plan.base_delta, plan.tax_delta) == (D("100.00"), D("18.00"))
+    assert plan.delta_basis == "tax_inclusive"
+
+
+def test_t01_installation_waiver_matches_zero_line():
+    install = verify(load("T01").facts)[1]
+    assert install.verdict == "matched" and install.delta == D("0.00")
+
+
+def test_t02_higher_total_than_base_is_not_an_accusation():
+    findings = verify(load("T02").facts)
+    assert [f.verdict for f in findings] == ["matched", "matched"]
+    assert findings[0].observed == D("588.82") > D("499")
+
+
+def test_t03_waived_fee_adds_no_tax():
+    finding = verify(load("T03").facts)[0]
+    assert finding.delta == D("100.00")
+
+
+def test_t04_expired_promo_is_not_compared_and_regular_price_matches_on_base():
+    promo, regular = verify(load("T04").facts)
+    assert promo.verdict == "not_yet_verifiable"
+    assert regular.verdict == "matched" and regular.delta_basis == "before_tax"
+    assert "no tax-inclusive total" in regular.explanation
+
+
+def test_t05_asks_for_activation_date():
+    findings = verify(load("T05").facts)
+    assert {f.question for f in findings} == {"activation_date"}
+
+
+def test_t06_does_not_accuse_on_tax_alone():
+    finding = verify(load("T06").facts)[0]
+    assert finding.verdict == "needs_review" and finding.question == "tax_basis"
+    assert "matches the offer" in finding.explanation
+
+
+def test_t07_conflict_is_flagged_on_both_promises():
+    findings = verify(load("T07").facts)
+    assert [f.question for f in findings] == ["conflict", "conflict"]
+
+
+def test_t08_combined_period_is_not_prorated():
+    assert verify(load("T08").facts)[0].question == "combined_period"
+
+
+def test_t10_blank_order_date_needs_review():
+    case = load("T10")
+    case.facts.charges[0].order_date = None
+    finding = verify(case.facts)[0]
+    assert finding.verdict == "needs_review" and finding.question == "order_date"
+
+
+def test_t10_order_after_validity_is_not_tested():
+    case = load("T10")
+    case.facts.charges[0].order_date = date(2026, 11, 27)
+    assert verify(case.facts)[0].verdict == "not_yet_verifiable"
+
+
+def test_t10_subtotal_below_minimum_does_not_apply():
+    case = load("T10")
+    case.facts.charges[0].product_subtotal = D("800")
+    assert verify(case.facts)[0].verdict == "not_yet_verifiable"
+
+
+def test_blank_bill_amount_is_unknown_not_zero():
+    case = load("T01")
+    case.facts.charges[0].amount = None
+    finding = verify(case.facts)[0]
+    assert finding.verdict == "needs_review" and finding.delta is None
+    assert finding.question == "observed_amount"
+
+
+def test_blank_promised_amount_needs_review():
+    case = load("T01")
+    case.facts.commitments[0].amount = None
+    assert verify(case.facts)[0].question == "promised_amount"
+
+
+def test_user_correction_recalculates():
+    case = load("T01")
+    case.facts.commitments[0].amount = D("599")
+    assert verify(case.facts)[0].verdict == "matched"
+    case.facts.commitments[0].amount = D("499")
+    assert verify(case.facts)[0].delta == D("118.00")
+
+
+def test_missing_activation_after_clearing_date():
+    case = load("T01")
+    case.facts.commitments[0].activation_date = None
+    assert verify(case.facts)[0].question == "activation_date"
+
+
+def test_no_default_gst_rate():
+    case = load("T01")
+    case.facts.charges[0].tax_rate = None
+    case.facts.charges[0].tax_amount = None
+    finding = verify(case.facts)[0]
+    assert finding.delta_basis == "before_tax" and finding.delta == D("100.00")
+
+
+def test_inconsistent_bill_tax_needs_review():
+    case = load("T01")
+    case.facts.charges[0].tax_amount = D("100.00")
+    assert verify(case.facts)[0].question == "tax_rate"
+
+
+def test_offer_and_bill_rates_disagree():
+    case = load("T02")
+    case.facts.charges[0].tax_rate = D("12")
+    case.facts.charges[0].tax_amount = None
+    assert verify(case.facts)[0].question == "tax_rate"
+
+
+def test_partial_month_is_not_prorated():
+    case = load("T02")
+    case.facts.charges[0].period_start = date(2026, 11, 10)
+    assert verify(case.facts)[0].question == "partial_period"
+
+
+def test_two_matching_lines_need_review():
+    case = load("T02")
+    case.facts.charges.append(case.facts.charges[0].model_copy(update={"item_id": "c3"}))
+    assert verify(case.facts)[0].question == "line_match"
+
+
+def test_inclusive_offer_compares_totals():
+    facts = CaseFacts(
+        commitments=[Commitment(promise_id="p", kind="fixed_price", item="plan", amount=D("588.82"),
+                                unit="monthly", tax_mode="inclusive")],
+        charges=[ObservedCharge(item_id="c", item="plan", amount=D("499"), tax_mode="exclusive",
+                                tax_rate=D("18"), period_start=date(2026, 11, 1),
+                                period_end=date(2026, 11, 30))],
     )
-    cases["T02"] = make_case(
-        "First three months from activation 1 Nov 2026: ₹499/month plus 18% GST. Installation is free.",
-        "Period 1–30 Nov 2026: plan ₹499, GST ₹89.82, installation ₹0, total ₹588.82.",
-        {"kind": "promotional_price", "amount": "499", "tax_mode": "exclusive",
-         "activation_date": NOV1, "duration_months": 3, "tax_rate": "18"},
-        {"amount": "499", "tax_mode": "exclusive", "tax_amount": "89.82", **nov_period},
-    )
-    cases["T03"] = make_case(
-        "Installation is free for this broadband order, activated 5 Nov 2026.",
-        "Installation service: ₹100 inclusive, no additional GST on this line. Service activated 5 Nov 2026.",
-        {"kind": "waived_fee", "amount": "0"}, {"amount": "100", "tax_mode": "inclusive"},
-        target="installation", unit="once",
-    )
-    cases["T04"] = make_case(
-        "From 1 Aug 2026: ₹499/month for Aug, Sep, Oct; from 1 Nov onwards the regular price is ₹799/month. Prices before tax.",
-        "1–30 Nov 2026: recurring plan price ₹799 before tax.",
-        {"kind": "promotional_price", "amount": "499", "tax_mode": "exclusive",
-         "effective_start": date(2026, 8, 1), "effective_end": date(2026, 10, 31),
-         "post_promo_amount": "799", "post_promo_start": NOV1},
-        {"amount": "799", "tax_mode": "exclusive", **nov_period},
-    )
-    cases["T05"] = make_case(
-        "₹499/month for the first three months after activation; then ₹799/month.",
-        "Monthly plan ₹799 for Nov 2026.",
-        {"kind": "promotional_price", "amount": "499", "duration_months": 3,
-         "post_promo_amount": "799"},
-        {"amount": "799", **nov_period},
-    )
-    cases["T06"] = make_case(
-        "Monthly broadband plan ₹499 only.",
-        "Plan base ₹499, GST ₹89.82, total ₹588.82, Nov 2026.",
-        {"amount": "499"}, {"amount": "499", "tax_mode": "exclusive", "tax_amount": "89.82", **nov_period},
-    )
-    cases["T07"] = make_case(
-        "1 Nov: plan for Nov ₹499 before GST.", "Nov plan ₹599 before GST.",
-        {"amount": "499", "tax_mode": "exclusive", "effective_start": NOV1, "effective_end": NOV30},
-        {"amount": "599", "tax_mode": "exclusive", **nov_period},
-    )
-    promises, _, evidence = cases["T07"]
-    correction = "2 Nov: correction, Nov plan ₹599 before GST."
-    evidence.append(Evidence(evidence_id="second", case_id="synthetic", kind="text", raw_text=correction))
-    promises.append(Commitment.model_validate({
-        **promises[0].model_dump(), "promise_id": "p2", "amount": "599",
-        "source_refs": [SourceRef(evidence_id="second", excerpt=correction)],
-    }))
-    cases["T08"] = make_case(
-        "₹499 per month before GST.",
-        "Total recurring charges ₹1,198 before GST for Nov–Dec 2026 (single combined line, no allocation or discounts specified).",
-        {"amount": "499", "tax_mode": "exclusive"},
-        {"amount": "1198", "tax_mode": "exclusive", "period_start": NOV1, "period_end": date(2026, 12, 31)},
-    )
-    cases["T09"] = make_case(
-        "Free delivery for all orders placed by 25 Nov 2026, no minimum cart value.",
-        "Order placed 20 Nov 2026. Product ₹699. Delivery fee ₹49 inclusive, no separate tax on this charge. Total ₹748.",
-        {"kind": "waived_fee", "effective_end": NOV25, "date_basis": "order"},
-        {"amount": "49", "tax_mode": "inclusive", "order_date": date(2026, 11, 20)},
-        target="delivery", unit="once",
-    )
-    cases["T10"] = make_case(
-        "₹200 off orders of ₹999 or more, valid through 25 Nov 2026. Applies to product subtotal, no coupon code required.",
-        "Order date 21 Nov 2026. Product subtotal ₹1,299. Discount ₹0. Delivery ₹0. No tax in this example. Total ₹1,299.",
-        {"kind": "absolute_discount", "amount": "200", "minimum_subtotal": "999",
-         "discount_basis": "product_subtotal", "effective_end": NOV25, "date_basis": "order"},
-        {"amount": "0", "discount_basis": "product_subtotal", "order_date": date(2026, 11, 21),
-         "product_subtotal": "1299"},
-        target="discount", unit="once",
-    )
-    return cases
+    assert verify(facts)[0].verdict == "matched"
 
 
-@pytest.mark.parametrize(("case_id", "verdict", "delta", "basis"), [
-    ("T01", "potential_mismatch", "118.00", "gross"),
-    ("T02", "matched", "0.00", "gross"),
-    ("T03", "potential_mismatch", "100.00", "gross"),
-    ("T04", "matched", "0.00", "base"),
-    ("T05", "needs_review", None, None),
-    ("T06", "needs_review", None, None),
-    ("T07", "needs_review", None, None),
-    ("T08", "needs_review", None, None),
-    ("T09", "potential_mismatch", "49.00", "gross"),
-    ("T10", "potential_mismatch", "200.00", "discount"),
-], ids=[f"T{index:02}" for index in range(1, 11)])
-def test_labelled_case(synthetic_cases, case_id, verdict, delta, basis):
-    findings = verify_commitments(*synthetic_cases[case_id])
-    assert len(findings) == (2 if case_id == "T07" else 1)
-    for finding in findings:
-        assert finding.verdict == verdict
-        assert finding.delta == (Decimal(delta) if delta is not None else None)
-        assert finding.comparison_basis == basis
-        assert {"offer", "bill"} <= {ref.evidence_id for ref in finding.source_refs}
-    if case_id == "T01":
-        assert findings[0].base_delta == Decimal("100.00")
-        assert findings[0].tax_delta == Decimal("18.00")
-        assert findings[0].expected_amount == Decimal("588.82")
-        assert findings[0].observed_amount == Decimal("706.82")
-    if case_id == "T04":
-        assert findings[0].tax_delta is None
-    if case_id == "T05":
-        assert "activation_date" in findings[0].missing_fields
+def test_cashback_is_not_yet_verifiable():
+    facts = CaseFacts(commitments=[Commitment(promise_id="p", kind="cashback", amount=D("50"))])
+    assert verify(facts)[0].verdict == "not_yet_verifiable"
 
 
-def change(record, **fields):
-    return type(record).model_validate({**record.model_dump(), **fields})
+def test_missing_bill_line_is_not_yet_verifiable():
+    facts = CaseFacts(commitments=[Commitment(promise_id="p", kind="waived_fee", item="delivery")])
+    assert verify(facts)[0].verdict == "not_yet_verifiable"
 
 
-@pytest.mark.parametrize(("case_id", "promise_changes", "charge_changes", "reason"), [
-    ("T01", {}, {"tax_rate": None, "tax_amount": None}, "applicable_tax"),
-    ("T01", {}, {"tax_amount": "108.00"}, "tax_amount"),
-    ("T01", {"tax_rate": "12"}, {}, "tax_rate"),
-    ("T01", {}, {"currency": "USD"}, "currency"),
-    ("T01", {}, {"amount": None}, "observed_amount"),
-    ("T01", {}, {"unit": "once"}, "unit"),
-    ("T01", {}, {"period_start": date(2026, 11, 2)}, "billing_period"),
-    ("T01", {}, {"prorated": True}, "billing_period"),
-    ("T01", {}, {"conditions": ["Variable usage"]}, "conditions"),
-    ("T01", {"conditions": ["New subscribers only"]}, {}, "conditions"),
-    ("T01", {"effective_start": date(2026, 11, 2)}, {}, "promotion_dates"),
-    ("T09", {}, {"order_date": None}, "order_date"),
-    ("T09", {}, {"order_date": date(2026, 11, 26)}, "effective_dates"),
-    ("T10", {}, {"product_subtotal": "998"}, "minimum_subtotal"),
-    ("T10", {}, {"product_subtotal": None}, "product_subtotal"),
-    ("T10", {}, {"discount_basis": None}, "discount_basis"),
-])
-def test_unsafe_comparisons(synthetic_cases, case_id, promise_changes, charge_changes, reason):
-    (promise,), (charge,), evidence = synthetic_cases[case_id]
-    finding, = verify_commitments([change(promise, **promise_changes)], [change(charge, **charge_changes)], evidence)
-    assert finding.verdict == "needs_review"
-    assert finding.delta is None
-    assert reason in finding.missing_fields
+def test_non_inr_needs_review():
+    case = load("T03")
+    case.facts.charges[0].currency = "USD"
+    assert verify(case.facts)[0].question == "currency"
 
 
-def test_unknown_tax_preserves_base_comparison(synthetic_cases):
-    promises, (charge,), evidence = synthetic_cases["T01"]
-    finding, = verify_commitments(promises, [change(charge, tax_rate=None, tax_amount=None)], evidence)
-    assert finding.base_delta == Decimal("100.00")
-    assert finding.tax_delta is None
-    assert finding.delta is None
+def test_rounding_is_half_up():
+    assert money(D("0.005")) == D("0.01")
+    assert line_tax(D("0.25"), D("18")) == D("0.05")  # 0.045 -> 0.05
 
 
-def test_inclusive_line_tax_is_not_added_twice(synthetic_cases):
-    (promise,), (charge,), evidence = synthetic_cases["T01"]
-    evidence[1] = change(evidence[1], raw_text="November plan ₹706.82 including ₹107.82 GST at 18%.")
-    charge = change(charge, amount="706.82", tax_mode="inclusive",
-                    source_refs=[SourceRef(evidence_id="bill", excerpt=evidence[1].raw_text)])
-    finding, = verify_commitments([promise], [charge], evidence)
-    assert (finding.delta, finding.base_delta, finding.tax_delta) == (
-        Decimal("118.00"), Decimal("100.00"), Decimal("18.00"),
-    )
+def test_add_months_clamps_day():
+    assert add_months(date(2026, 1, 31), 1) == date(2026, 2, 28)
 
 
-def test_half_up_tax_rounding_uses_separately_rounded_lines():
-    data = make_case(
-        "₹0.025 before tax", "₹0.075 before tax, line tax rate 50%",
-        {"amount": "0.025", "tax_mode": "exclusive"},
-        {"amount": "0.075", "tax_mode": "exclusive", "tax_rate": "50"},
-        target="item", unit="once",
-    )
-    with localcontext() as context:
-        context.prec = 3
-        finding, = verify_commitments(*data)
-    assert finding.expected_amount == Decimal("0.05")
-    assert finding.observed_amount == Decimal("0.12")
-    assert finding.base_delta == Decimal("0.05")
-    assert finding.tax_delta == Decimal("0.02")
-    assert finding.delta == Decimal("0.07")
-
-
-def test_duplicate_and_missing_lines(synthetic_cases):
-    promises, (charge,), evidence = synthetic_cases["T09"]
-    duplicate, = verify_commitments(promises, [charge, change(charge, item_id="other")], evidence)
-    missing, = verify_commitments(promises, [change(charge, target="installation")], evidence)
-    future, = verify_commitments(promises, [], evidence)
-    partial, = verify_commitments(promises, [], evidence, outcome_available=True)
-    assert duplicate.verdict == missing.verdict == partial.verdict == "needs_review"
-    assert future.verdict == "not_yet_verifiable"
-    assert all(item.delta is None for item in (duplicate, missing, partial, future))
-
-
-def test_unsupported_future_benefit(synthetic_cases):
-    (promise,), charges, evidence = synthetic_cases["T09"]
-    promise = change(promise, kind="cashback", outcome_due_date=date(2026, 12, 1))
-    pending, = verify_commitments([promise], charges, evidence, as_of=NOV30)
-    due, = verify_commitments([promise], charges, evidence, as_of=date(2026, 12, 1))
-    assert pending.verdict == "not_yet_verifiable"
-    assert due.verdict == "needs_review"
-
-
-def test_unverified_quote_blocks_verdict(synthetic_cases):
-    (promise,), charges, evidence = synthetic_cases["T01"]
-    promise = change(promise, source_refs=[SourceRef(evidence_id="offer", excerpt="₹499")])
-    finding, = verify_commitments([promise], charges, evidence)
-    assert finding.verdict == "needs_review"
-    assert finding.source_refs[0].status == "unverified"
-
-
-def test_user_edit_recalculates_and_preserves_original_quote(synthetic_cases):
-    (promise,), charges, evidence = synthetic_cases["T01"]
-    correction = Correction(field="amount", original_value="499", corrected_value="599")
-    revised = change(promise, amount="599", corrections=[correction])
-    finding, = verify_commitments([revised], charges, evidence)
-    assert finding.verdict == "matched"
-    assert finding.corrections == (correction,)
-    assert finding.corrections[0].provenance == "user_corrected"
-    assert finding.source_refs[0].excerpt.startswith("Sir 499")
-    assert promise.amount == Decimal("499")
-
-
-def test_two_commitments_use_their_own_bill_lines(synthetic_cases):
-    (price,), (plan,), evidence = synthetic_cases["T01"]
-    waiver = Commitment(
-        case_id=price.case_id, promise_id="waiver", kind="waived_fee",
-        description="Synthetic installation waiver", target="installation", unit="once",
-        currency="INR", source_refs=[SourceRef(evidence_id="offer", excerpt="Installation free.")],
-    )
-    installation = ObservedCharge(
-        case_id=price.case_id, item_id="installation", target="installation",
-        amount=Decimal(0), currency="INR", unit="once",
-        source_refs=[SourceRef(evidence_id="bill", excerpt="No installation charge.")],
-    )
-    price_finding, fee_finding = verify_commitments([price, waiver], [installation, plan], evidence)
-    assert (price_finding.verdict, price_finding.observed_item_id) == ("potential_mismatch", plan.item_id)
-    assert (fee_finding.verdict, fee_finding.observed_item_id) == ("matched", installation.item_id)
-    assert fee_finding.delta == Decimal("0.00")
-
-
-def test_threshold_is_inclusive_and_higher_discount_has_negative_delta(synthetic_cases):
-    promises, (charge,), evidence = synthetic_cases["T10"]
-    receipt = "Order date 21 Nov 2026. Product subtotal ₹999. Discount ₹225."
-    charge = change(
-        charge, product_subtotal="999", amount="225",
-        source_refs=[SourceRef(evidence_id="bill", excerpt=receipt)],
-    )
-    evidence[1] = change(evidence[1], raw_text=receipt)
-    finding, = verify_commitments(promises, [charge], evidence)
-    assert finding.verdict == "potential_mismatch"
-    assert finding.delta == Decimal("-25.00")
-
-
-def test_image_derived_evidence_does_not_count_as_verified_text(synthetic_cases):
-    promises, charges, evidence = synthetic_cases["T01"]
-    evidence[1] = change(evidence[1], kind="pdf", provenance="image_derived")
-    finding, = verify_commitments(promises, charges, evidence)
-    assert finding.verdict == "needs_review"
-    assert finding.source_refs[-1].status == "image_derived"
-
-
-@pytest.mark.parametrize("amount", [499.0, True, "-1", "NaN", "Infinity"])
-def test_invalid_money_is_rejected(synthetic_cases, amount):
-    (promise,), _, _ = synthetic_cases["T01"]
-    with pytest.raises(ValidationError):
-        change(promise, amount=amount)
+def test_fixture_excerpts_are_verified_quotes():
+    for case in CASES.values():
+        for record in [*case.facts.commitments, *case.facts.charges]:
+            assert record.sources and all(ref.status == "verified" for ref in record.sources)

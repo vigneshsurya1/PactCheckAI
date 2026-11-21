@@ -1,5 +1,3 @@
-from pactcheck.ui import render_app
+from pactcheck.ui import main
 
-
-if __name__ == "__main__":
-    render_app()
+main()

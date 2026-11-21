@@ -1,127 +1,220 @@
-"""Prepare bounded, in-memory text and image inputs for evidence extraction."""
+"""Evidence intake: pasted text, PDF, PNG and JPEG, validated before any AI call."""
 
+from __future__ import annotations
+
+import re
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from io import BytesIO
-from pathlib import PureWindowsPath
-from uuid import uuid4
-
-import pymupdf
-from PIL import Image, ImageOps, UnidentifiedImageError
-
-from pactcheck.schemas import Evidence
-
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_PDF_PAGES = 3
 MAX_TEXT_CHARS = 20_000
-MAX_INPUT_PIXELS = 20_000_000
-MAX_IMAGE_SIDE = 1600
+MIN_PAGE_TEXT = 20  # fewer characters than this means a scanned page
+
+IMAGE_TYPES = {b"\x89PNG\r\n\x1a\n": "image/png", b"\xff\xd8\xff": "image/jpeg"}
 
 
-class IngestionError(ValueError):
-    """A safe message describing an input the user can replace or paste."""
+class EvidenceError(ValueError):
+    """A user-facing reason the evidence was rejected."""
 
 
-@dataclass(frozen=True)
-class PreparedEvidence:
-    evidence: Evidence
-    vision_images: tuple[bytes, ...] = field(default=(), repr=False)
+@dataclass
+class Evidence:
+    role: str  # "offer" or "outcome"
+    kind: str  # "text", "pdf_text", "pdf_scan", "image"
+    text: str = ""  # retained text used to check quotes (empty for images/scans)
+    data: bytes | None = None  # raw bytes sent to the model for images/scans
+    media_type: str | None = None
+    filename: str | None = None
+    confidence: float = 1.0  # OCR confidence 0-1; 1.0 for typed or digital text
+    table: object | None = None  # pdftables.TableDoc for itemised digital PDFs
+    reader: str = "local"  # "local" OCR/rules, or "aws" (Amazon Textract)
+    note: str = ""  # e.g. why AWS reading fell back to local
+    evidence_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    ingested_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+    @property
+    def image_derived(self) -> bool:
+        return self.kind in ("image", "pdf_scan")
 
 
-def _text_within_limit(text: str) -> str:
+def ingest_text(role: str, text: str) -> Evidence:
+    text = text.strip()
+    if not text:
+        raise EvidenceError("The text box is empty.")
     if len(text) > MAX_TEXT_CHARS:
-        raise IngestionError("Use at most 20,000 characters per evidence item. Paste only the relevant excerpt.")
-    return text
+        raise EvidenceError(f"Text is limited to {MAX_TEXT_CHARS:,} characters. Paste only the relevant part.")
+    return Evidence(role=role, kind="text", text=text)
 
 
-def _evidence(case_id: str, kind: str, **metadata) -> Evidence:
-    return Evidence(
-        case_id=case_id, evidence_id=uuid4().hex, kind=kind,
-        ingested_at=datetime.now(timezone.utc), **metadata,
-    )
+def ingest_file(role: str, filename: str, data: bytes, *, use_aws: bool = False) -> Evidence:
+    if len(data) > MAX_FILE_BYTES:
+        raise EvidenceError("Files are limited to 8 MB.")
+    if not data:
+        raise EvidenceError("The file is empty.")
+    if data.startswith(b"%PDF"):
+        return _ingest_pdf(role, filename, data, use_aws=use_aws)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":  # phone screenshots and WhatsApp images are often WebP
+        data = _to_png(data)
+    for magic, media_type in IMAGE_TYPES.items():
+        if data.startswith(magic):
+            _check_image(data)
+            if use_aws:
+                evidence = _read_with_aws(role, filename, [data], kind="image", media_type=media_type)
+                if evidence is not None:
+                    return evidence
+            from .ocr import image_to_text
+
+            text, confidence = image_to_text(data)
+            if not text.strip():
+                raise EvidenceError("No text could be read from this image. Try a clearer photo, or type the details.")
+            return Evidence(role=role, kind="image", text=text, data=data, media_type=media_type,
+                            filename=filename, confidence=confidence, note=_LAST_AWS_ERROR.pop() if _LAST_AWS_ERROR else "")
+    raise EvidenceError("Unsupported file. Upload a PDF, PNG, JPEG or WebP, or paste the text instead.")
 
 
-def ingest_text(case_id: str, text: str) -> PreparedEvidence:
-    if not _text_within_limit(text).strip():
-        raise IngestionError("Paste the relevant evidence or select a file.")
-    return PreparedEvidence(_evidence(case_id, "text", raw_text=text))
+_LAST_AWS_ERROR: list[str] = []
 
 
-def _prepare_image(data: bytes, expected_format: str) -> bytes:
-    with Image.open(BytesIO(data), formats=[expected_format]) as original:
-        if original.width * original.height > MAX_INPUT_PIXELS:
-            raise IngestionError("Use an image under 20 megapixels or paste the relevant text.")
-        if getattr(original, "n_frames", 1) != 1:
-            raise IngestionError("Use a single-frame image or paste the relevant text.")
-        image = ImageOps.exif_transpose(original)
-        image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
-        # Render onto white so transparent screenshots retain legible text.
-        rgba = image.convert("RGBA")
-        rgb = Image.new("RGB", rgba.size, "white")
-        rgb.paste(rgba, mask=rgba.getchannel("A"))
-        encoded = BytesIO()
-        rgb.save(encoded, format="JPEG", quality=90)
-        return encoded.getvalue()
+def _read_with_aws(role: str, filename: str, pages: list[bytes], *, kind: str, media_type: str,
+                   pdf: bytes | None = None) -> Evidence | None:
+    """Amazon Textract: text for every document, plus invoice items/GST/totals for bills.
 
+    Returns None (and records why) so the caller can fall back to local OCR.
+    """
+    from . import cloud
 
-def _prepare_pdf(data: bytes) -> tuple[str, tuple[bytes, ...]]:
-    text_parts = []
-    images = []
-    with pymupdf.open(stream=data, filetype="pdf") as document:
-        if document.needs_pass:
-            raise IngestionError("This PDF is password protected. Paste its relevant text.")
-        if not 1 <= document.page_count <= MAX_PDF_PAGES:
-            raise IngestionError("Upload a PDF with 1–3 pages or paste the relevant text.")
-        text_chars = 0
-        for page in document:
-            page_text = page.get_text()
-            text_chars += len(page_text) + bool(text_parts)
-            if text_chars > MAX_TEXT_CHARS:
-                raise IngestionError("The PDF contains too much text. Paste only the relevant excerpt.")
-            text_parts.append(page_text)
-            meaningful_chars = sum(character.isalnum() for character in page_text)
-            if meaningful_chars < 12 or page_text.count("\ufffd") > meaningful_chars / 4:
-                width, height = page.rect.width, page.rect.height
-                if min(width, height) <= 0:
-                    raise IngestionError("This PDF page cannot be rendered. Paste the relevant text.")
-                zoom = min(2, MAX_IMAGE_SIDE / max(width, height))
-                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-                images.append(pixmap.tobytes("jpeg", jpg_quality=90))
-    return "\n".join(text_parts), tuple(images)
-
-
-def ingest_upload(case_id: str, filename: str, data: bytes) -> PreparedEvidence:
-    name = PureWindowsPath(filename).name
-    suffix = PureWindowsPath(name).suffix.lower()
-    if suffix not in {".pdf", ".png", ".jpg", ".jpeg"}:
-        raise IngestionError("Use a PDF, PNG, or JPEG file, or paste the relevant text.")
-    if not data or len(data) > MAX_FILE_BYTES:
-        raise IngestionError("Use a nonempty file of up to 8 MiB, or paste the relevant text.")
-
-    if suffix == ".pdf":
-        if not data.startswith(b"%PDF-"):
-            raise IngestionError("This file does not contain a readable PDF. Paste the relevant text.")
-        try:
-            text, images = _prepare_pdf(data)
-        except (RuntimeError, ValueError, OverflowError) as error:
-            if isinstance(error, IngestionError):
-                raise
-            raise IngestionError("This PDF could not be read. Paste the relevant text.") from None
-        record = _evidence(
-            case_id, "pdf", source_filename=name, extracted_text=text if text.strip() else None,
-            provenance="image_derived" if images else "original",
-        )
-        return PreparedEvidence(record, images)
-
-    image_format = "PNG" if suffix == ".png" else "JPEG"
     try:
-        jpeg = _prepare_image(data, image_format)
-    except Image.DecompressionBombError:
-        raise IngestionError("Use an image under 20 megapixels or paste the relevant text.") from None
-    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as error:
-        if isinstance(error, IngestionError):
-            raise
-        raise IngestionError("This image does not match its file type or could not be read. Paste the relevant text.") from None
-    record = _evidence(case_id, "image", source_filename=name, provenance="image_derived")
-    return PreparedEvidence(record, (jpeg,))
+        texts, scores, table = [], [], None
+        for page in pages:
+            text, score = cloud.read_text(page)
+            texts.append(text)
+            scores.append(score)
+            if role == "outcome":
+                page_table = cloud.read_expense(page)
+                if page_table is not None:
+                    if table is None:
+                        table = page_table
+                    else:
+                        table.items += page_table.items
+                        table.total = page_table.total or table.total
+        text = "\n".join(t for t in texts if t).strip()
+        if not text:
+            raise cloud.CloudError("Textract found no text in this file.")
+        return Evidence(role=role, kind=kind, text=text[:MAX_TEXT_CHARS], data=pdf or pages[0], media_type=media_type,
+                        filename=filename, confidence=sum(scores) / len(scores), table=table, reader="aws")
+    except cloud.CloudError as exc:
+        _LAST_AWS_ERROR[:] = [f"AWS reading unavailable ({exc}) Read on this computer instead."]
+        return None
+
+
+def _to_png(data: bytes) -> bytes:
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as image:
+            out = BytesIO()
+            image.convert("RGB").save(out, "PNG")
+            return out.getvalue()
+    except Exception as exc:
+        raise EvidenceError("The image could not be read. Paste the text or enter details manually.") from exc
+
+
+def _check_image(data: bytes) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as image:
+            image.verify()
+            width, height = image.size
+    except Exception as exc:  # Pillow raises many types for bad images
+        raise EvidenceError("The image could not be read. Paste the text or enter details manually.") from exc
+    if width * height > 20_000_000:
+        raise EvidenceError("The image is too large (over 20 megapixels).")
+
+
+def _ingest_pdf(role: str, filename: str, data: bytes, *, use_aws: bool = False) -> Evidence:
+    import pymupdf
+
+    try:
+        document = pymupdf.open(stream=data, filetype="pdf")
+    except Exception as exc:
+        raise EvidenceError("The PDF could not be opened. Paste the text or enter details manually.") from exc
+    with document:
+        if document.needs_pass:
+            raise EvidenceError("The PDF is password-protected.")
+        if document.page_count > MAX_PDF_PAGES:
+            raise EvidenceError(f"PDFs are limited to {MAX_PDF_PAGES} pages. Upload only the relevant pages.")
+        pages = [layout_text(page) for page in document]
+    text = "\n".join(pages).strip()
+    if all(len(page) >= MIN_PAGE_TEXT for page in pages) and text:
+        from .pdftables import fill_summary_from_text, read_pdf_tables
+
+        from .pdftables import read_text_table
+
+        table, text_table = read_pdf_tables(data, text), read_text_table(text)
+        for candidate in (table, text_table):
+            if candidate is not None:
+                fill_summary_from_text(candidate, text)
+        # The grid reader can mis-split headers ("AMOUNT" above "(₹)"); prefer the numbered-row reading
+        # when it finds more rows or its rows add up to the totals and the grid's don't.
+        if text_table is not None and (table is None or len(text_table.items) > len(table.items)
+                                       or (table.gst[0] == "unknown" and text_table.gst[0] != "unknown")):
+            table = text_table
+        return Evidence(role=role, kind="pdf_text", text=text[:MAX_TEXT_CHARS], filename=filename, table=table)
+    # Some or all pages are scans: read them (AWS if chosen, else local OCR) and label results image-derived.
+    if use_aws:
+        import pymupdf
+
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            images = [page.get_pixmap(dpi=200).tobytes("png") for page in document]
+        evidence = _read_with_aws(role, filename, images, kind="pdf_scan", media_type="application/pdf", pdf=data)
+        if evidence is not None:
+            return evidence
+    from .ocr import pdf_pages_to_text
+
+    ocr_text, confidence = pdf_pages_to_text(data)
+    if not ocr_text.strip():
+        raise EvidenceError("No text could be read from this PDF. Try a clearer copy, or type the details.")
+    return Evidence(role=role, kind="pdf_scan", text=ocr_text, data=data, media_type="application/pdf",
+                    filename=filename, confidence=confidence)
+
+
+def layout_text(page) -> str:
+    """Page text with words that sit on the same visual row joined into one line.
+
+    Plain PDF text puts every table cell on its own line ("LG AC", "8415", "1", "38,500.00"),
+    which loses which amount belongs to which item. Grouping words by their position keeps
+    each table row together: "1 LG AC 8415 1 38,500.00 38,500.00".
+    """
+    words = page.get_text("words")  # x0, y0, x1, y1, word, block, line, word_no
+    if not words:
+        return ""
+    words.sort(key=lambda w: ((w[1] + w[3]) / 2, w[0]))
+    rows: list[list] = []
+    for w in words:
+        middle, height = (w[1] + w[3]) / 2, w[3] - w[1]
+        if rows and abs(middle - rows[-1][0]) <= max(height, 4) * 0.45:
+            rows[-1][1].append(w)
+        else:
+            rows.append([middle, [w]])
+    return "\n".join(" ".join(w[4] for w in sorted(row, key=lambda w: w[0])) for _, row in rows).strip()
+
+
+def _normalize(text: str) -> str:
+    text = text.replace("–", "-").replace("—", "-").replace("₹", "₹")
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def excerpt_status(excerpt: str, source_text: str, *, image_derived: bool) -> str:
+    """'verified' only when the excerpt appears in the retained source text."""
+    if image_derived:
+        return "image_derived"
+    if excerpt.strip() and _normalize(excerpt) in _normalize(source_text):
+        return "verified"
+    return "unverified"
