@@ -1,0 +1,15 @@
+/.venv/
+/evaluation_runs/
+.env
+.env.*
+!.env.example
+secrets.toml
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
