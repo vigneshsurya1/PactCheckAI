@@ -11,7 +11,7 @@ import calendar
 import re
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from .schemas import CaseFacts, Commitment, ObservedCharge, SourceRef
 
@@ -40,7 +40,9 @@ INCLUSIVE = (r"incl(?:usive|uding|\.)?|\binc\.?\s*(?:of\s*)?(?:all\s*)?(?:gst|ta
 
 
 def _norm(text: str) -> str:
-    text = text.replace("–", "-").replace("—", "-").replace("−", "-")
+    # PDFs often carry odd dashes: soft hyphen (U+00AD), hyphen (U+2010), non-breaking hyphen (U+2011).
+    for dash in ("–", "—", "−", "­", "‐", "‑"):
+        text = text.replace(dash, "-")
     return text
 
 
@@ -78,7 +80,7 @@ def find_dates(text: str, default_year: int | None = None) -> list[_Date]:
 
     patterns = [
         ("iso", r"\b(\d{4})-(\d{2})-(\d{2})\b"),
-        ("dmy", r"\b(\d{1,2})[/.](\d{1,2})[/.](\d{4})\b"),
+        ("dmy", r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b"),  # 01/10/2026, 01.10.2026, 01-10-2026
         ("dmy2", r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{2})\b"),
         ("garbled", r"\b\d{1,2}\s*/\s*[a-z0-9]{1,3}\s*/\s*\d{2,4}\b"),  # OCR-damaged date like 21/m/26
         ("drange", r"\b(\d{1,2})\s*(?:-|to)\s*(\d{1,2})(?:st|nd|rd|th)?\s+" + MON + r",?\s*(\d{4})?"),
@@ -121,7 +123,19 @@ def find_dates(text: str, default_year: int | None = None) -> list[_Date]:
             if item:
                 found.append(item)
                 taken.append((m.start(), m.end()))
-    return sorted(found, key=lambda d: d.start)
+    found.sort(key=lambda d: d.start)
+    # Two full dates joined by "to" / "-" / "till" are one period: "01/10/2026 to 31/10/2026".
+    merged: list[_Date] = []
+    for d in found:
+        prev = merged[-1] if merged else None
+        if (prev is not None and prev.value and d.value and prev.last is None and d.last is None
+                and not prev.month_only and not d.month_only and d.value > prev.value
+                and re.fullmatch(r"\s*(?:-|to|till|until|through|thru)\s*", low[prev.end:d.start])):
+            merged[-1] = _Date(prev.start, d.end, prev.value, d.value,
+                               year_assumed=prev.year_assumed or d.year_assumed)
+        else:
+            merged.append(d)
+    return merged
 
 
 def first_year(text: str) -> int | None:
@@ -382,8 +396,16 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
     year = first_year(text)
     clauses = [part for c in _clauses(text, split_commas=False) for part in _split_free_items(c)]
     full_low = _norm(text).lower()
-    global_tax = "unknown"
+    # "No GST" anywhere on the quote, even on a heading that is otherwise skipped
+    # ("Estimate from Vasant Kirana (NO GST)"), means its prices are final.
+    global_tax = "inclusive" if re.search(NO_GST, full_low) else "unknown"
     activation: date | None = None
+    for clause in clauses:  # before noise is dropped: "Activation date: 01/10/2026" looks like a header line
+        low = clause.lower()
+        if re.search(r"activ|connection (?:date|from)|installed on", low):
+            for d in find_dates(clause, year):
+                if d.value and not d.month_only:
+                    activation = activation or d.value
     clauses = [c for c in clauses if not is_noise(c)]
     for clause in clauses:
         low = clause.lower()
@@ -392,10 +414,6 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
             mode = find_tax_mode(low)
             if mode != "unknown" and re.search(r"gst|tax", low):
                 global_tax = mode
-        if re.search(r"activ|connection (?:date|from)|installed on", low):
-            for d in dates:
-                if d.value and not d.month_only:
-                    activation = activation or d.value
     commitments: list[Commitment] = []
     previous_duration: int | None = None
     last_name = ""  # a product name on its own line, for a price on the next line
@@ -461,6 +479,8 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
                 end = d.last or d.value
             elif re.search(r"(?:from|starting|wef|w\.e\.f\.?|effective)\s*$", before.strip()) or (start is None and d.value and not d.month_only and dates.index(d) == 0 and re.search(r"from", low[:d.start])):
                 start = d.value
+                if d.last and not d.month_only:
+                    end = end or d.last  # "from 01/11/2026 till 30/11/2026" is read as one range
         listed = [m3 for m3 in re.finditer(r"\b" + MON, low) if not any(d.start <= m3.start() < d.end for d in dates)]
         if len(listed) >= 2 and year:
             months = [_month(x.group(1)) for x in listed]
@@ -552,16 +572,64 @@ TABLE_END = r"sub\s*-?\s*total|\btotal\b|in words|chargeable|bank details|^\s*(?
 MONEY = r"\d{1,3}(?:,\d{2,3})+(?:\.\d{2})?|\d+\.\d{2}"
 
 
+def _tax_for_all_lines(charges: list[ObservedCharge], rate: Decimal | None, tax_amount: Decimal | None,
+                       half: str, shared: dict[int, set[str]]) -> bool:
+    """One GST line printed under several charges: "Plan 799 / Installation 1,000 / GST 18% 323.82".
+
+    Applied to every untaxed line only when the printed tax equals rate x their sum (within ₹1);
+    otherwise the caller attaches it to the line just above, as before. CGST and SGST halves add up.
+    """
+    if rate is None or tax_amount is None:
+        return False
+    group = [c for c in charges if c.item != "discount" and c.amount is not None and c.amount > 0
+             and (c.tax_mode == "unknown" or id(c) in shared)]
+    if len(group) < 2 or abs(sum((c.amount for c in group), Decimal(0)) * rate / 100 - tax_amount) > 1:
+        return False
+    for c in group:
+        halves = shared.setdefault(id(c), set())
+        adding = bool(half and halves and half not in halves)
+        c.tax_rate = (c.tax_rate or Decimal(0)) + rate if adding else rate
+        c.tax_amount = (c.amount * c.tax_rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        c.tax_mode = "exclusive"
+        if half:
+            halves.add(half)
+    return True
+
+
+MAX_GST_FACTOR = Decimal("1.30")  # GST is at most 28%, so a grand total is never far above its subtotal
+
+
 def _bill_total(lines: list[str]) -> Decimal | None:
-    total = None
+    total = subtotal = None
     for line in lines:
         low = line.lower()
-        if re.search(r"before\s*tax|taxable|sub\s*-?\s*total|in\s*words", low.replace(" ", " ")):
+        if re.search(r"before\s*tax|taxable|sub\s*-?\s*total", low) and not re.search(r"in\s*words", low):
+            found = re.findall(MONEY, line)
+            if found:
+                subtotal = Decimal(found[-1].replace(",", ""))
             continue  # "Total Amount Before Tax" is the subtotal, not what you pay
+        if re.search(r"in\s*words", low) or re.search(r"\b(?:cgst|sgst|igst|utgst)\b", low):
+            continue  # "Total CGST: 5,670" is a tax line, not the total
         if re.search(r"grand\s*total|total\s*payable|net\s*payable|amount\s*payable|after\s*tax|^\s*total", low):
             found = re.findall(MONEY, line)
             if found:
                 total = Decimal(found[-1].replace(",", ""))
+    return _rupee_misread_fix(total, subtotal)
+
+
+def _rupee_misread_fix(total: Decimal | None, subtotal: Decimal | None) -> Decimal | None:
+    """OCR sometimes reads '₹' as a leading 7 or 2: '₹3,61,840' -> '73,61,840'.
+
+    Only corrected when the printed subtotal proves it: the read total is impossible (more than
+    subtotal + 30%) and dropping the first digit gives a total within subtotal..subtotal + 30%.
+    """
+    if total is None or not subtotal or subtotal <= total <= subtotal * MAX_GST_FACTOR:
+        return total
+    digits = format(total, "f")
+    if digits[0] in "72" and len(digits.split(".")[0]) > 1:
+        fixed = Decimal(digits[1:])
+        if subtotal <= fixed <= subtotal * MAX_GST_FACTOR:
+            return fixed
     return total
 
 
@@ -734,6 +802,7 @@ def read_bill(text: str, warnings: list[str]) -> tuple[list[ObservedCharge], dat
     subtotal: Decimal | None = None
     last: ObservedCharge | None = None
     split_halves: dict[int, set[str]] = {}  # which GST halves (cgst/sgst) each charge has had
+    shared_tax: dict[int, set[str]] = {}  # charges taxed by one GST line printed for the whole bill
     for clause in _clauses(text, split_commas=True):
         low = clause.lower()
         if is_noise(clause):
@@ -751,8 +820,13 @@ def read_bill(text: str, warnings: list[str]) -> tuple[list[ObservedCharge], dat
             if last is not None:
                 rate = find_rate(clause)
                 tax_amount = next((a.value for a in amounts if a.currency or a.value != rate), None)
-                # CGST and SGST (or UTGST) are two halves of one GST: CGST 9% + SGST 9% = 18%.
                 half = re.search(r"\b(cgst|sgst|utgst)\b", low)
+                if _tax_for_all_lines(charges, rate, tax_amount, half.group(1) if half else "", shared_tax):
+                    for c in charges:
+                        if id(c) in shared_tax:
+                            c.sources.append(SourceRef(evidence="outcome", excerpt=clause))
+                    continue
+                # CGST and SGST (or UTGST) are two halves of one GST: CGST 9% + SGST 9% = 18%.
                 seen = split_halves.setdefault(id(last), set())
                 if half and seen and half.group(1) not in seen:
                     if rate is not None and last.tax_rate is not None:
@@ -916,8 +990,8 @@ def charges_from_table(doc, text: str) -> list[ObservedCharge]:
             item_id="", item="discount" if discount else _category(row.title, row.detail),  # type: ignore[arg-type]
             description=row.title, detail=row.detail, amount=abs(row.amount),
             tax_mode="inclusive" if discount else mode, tax_rate=None if discount else rate,  # type: ignore[arg-type]
-            quantity=row.quantity, unit_rate=row.rate, order_date=order_date or bill_date,
-            sources=[SourceRef(evidence="outcome", excerpt=row.title)]))
+            quantity=row.quantity, quantity_unit=(row.unit or "").strip().lower(), unit_rate=row.rate,
+            order_date=order_date or bill_date, sources=[SourceRef(evidence="outcome", excerpt=row.title)]))
     if not any(c.item == "discount" for c in out) and doc.discount is not None:
         out.append(ObservedCharge(item_id="", item="discount", description="Discount", amount=doc.discount,
                                   tax_mode="inclusive", order_date=order_date or bill_date,
@@ -959,6 +1033,13 @@ def pair_items(commitments: list[Commitment], charges: list[ObservedCharge]) -> 
 def read_evidence(offer, bill) -> tuple[CaseFacts, list[str]]:
     """Read uploaded evidence. Two itemised PDFs are compared row by row; anything else uses the text reader."""
     offer_table, bill_table = getattr(offer, "table", None), getattr(bill, "table", None)
+    if (bill_table is not None and getattr(bill_table, "source", "") == "textract" and bill_table.items
+            and bill_table.gst[0] == "unknown"):
+        # Textract's invoice reader can drop rows or misread the total. Its rows don't add up here, so
+        # read the bill's plain text too and use that when it does add up to its total.
+        facts, warnings = _read_as_text(offer, bill, None)
+        if _adds_up(facts):
+            return facts, warnings
     if offer_table is not None and bill_table is not None and offer_table.items and bill_table.items:
         warnings: list[str] = []
         commitments = commitments_from_table(offer_table, offer.text)
@@ -990,6 +1071,10 @@ def read_evidence(offer, bill) -> tuple[CaseFacts, list[str]]:
         return CaseFacts(commitments=commitments, charges=charges, bill_date=bill_date,
                          offer_total=offer_total_from_text(offer.text, commitments),
                          bill_total=bill_table.total), warnings
+    return _read_as_text(offer, bill, bill_table)
+
+
+def _read_as_text(offer, bill, bill_table) -> tuple[CaseFacts, list[str]]:
     facts, warnings = read_case(offer.text, bill.text)
     # Keep both grand totals so the result can say how much more was paid, even when items need review.
     facts.offer_total = offer_total_from_text(offer.text, facts.commitments)
@@ -997,6 +1082,27 @@ def read_evidence(offer, bill) -> tuple[CaseFacts, list[str]]:
     facts.bill_total = (bill_table.total if bill_table is not None and bill_table.total is not None
                         else _bill_total(lines) or _stacked_total(lines))
     return facts, warnings
+
+
+def _adds_up(facts: CaseFacts) -> bool:
+    """True when the bill lines, with their GST, come to the bill's grand total (within ₹1)."""
+    if facts.bill_total is None or not facts.charges:
+        return False
+    payable = Decimal(0)
+    for c in facts.charges:
+        if c.amount is None:
+            return False
+        if c.item == "discount":
+            payable -= c.amount
+        elif c.tax_mode == "inclusive":
+            payable += c.amount
+        elif c.tax_mode == "exclusive" and c.tax_amount is not None:
+            payable += c.amount + c.tax_amount
+        elif c.tax_mode == "exclusive" and c.tax_rate is not None:
+            payable += c.amount * (1 + c.tax_rate / 100)
+        else:
+            return False
+    return abs(payable - facts.bill_total) <= 1
 
 
 def offer_total_from_text(text: str, commitments: list[Commitment]) -> Decimal | None:

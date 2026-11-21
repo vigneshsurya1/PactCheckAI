@@ -94,6 +94,7 @@ class ObservedCharge(BaseModel):
     product_subtotal: Decimal | None = None
     combined_periods: bool = False  # one line covering several billing periods
     quantity: Decimal | None = None
+    quantity_unit: str = ""  # "g", "kg", "unit", "pcs"… as printed next to the quantity
     unit_rate: Decimal | None = None
     detail: str = ""
     sources: list[SourceRef] = Field(default_factory=list)

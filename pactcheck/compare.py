@@ -106,9 +106,29 @@ def purchase(facts: CaseFacts) -> Purchase | None:
         paid = charge.amount
         if charge.tax_mode == "exclusive" and charge.tax_rate:
             paid = paid * (1 + charge.tax_rate / 100)
-    quantity = charge.quantity if charge.quantity and charge.quantity > 1 else Decimal(1)
+    quantity = countable(charge)
     each = (paid / quantity).quantize(CENT, rounding=ROUND_HALF_UP)
     return Purchase(name=charge.description, query=query, paid_each=each, quantity=quantity)
+
+
+COUNT_UNITS = {"", "unit", "units", "no", "nos", "pc", "pcs", "piece", "pieces", "set", "sets", "pair", "pairs",
+               "box", "boxes", "pack", "packs", "item", "items", "qty", "ea", "each"}
+
+
+def countable(charge: ObservedCharge) -> Decimal:
+    """How many separate items the line is for. 2 pcs -> 2. 30 g, 2.5 kg, 3 L or 120 sq ft -> 1.
+
+    Online listings are priced per item, so the price paid is split only across a count, never
+    across a weight or measure (a 30 g gold chain is one chain, not 30 things).
+    """
+    q = charge.quantity
+    if q is None or q <= 1 or q != q.to_integral_value():
+        return Decimal(1)
+    if charge.quantity_unit.lower().strip(". ") not in COUNT_UNITS:
+        return Decimal(1)  # g, kg, L, m, sq ft, hours…
+    if not charge.quantity_unit and q.as_tuple().exponent < 0:
+        return Decimal(1)  # "30.000" with no unit is a measured amount, not a count
+    return q.normalize() if q.normalize().as_tuple().exponent >= 0 else q
 
 
 def search_links(query: str) -> list[tuple[str, str]]:
