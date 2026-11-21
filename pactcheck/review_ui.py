@@ -37,7 +37,6 @@ DATES = {
     "activation_date", "effective_start", "effective_end", "post_promo_start", "outcome_due_date",
     "period_start", "period_end", "order_date", "service_date",
 }
-COMMON = ("target", "amount", "currency", "unit", "tax_mode")
 DETAILS = ("tax_rate", "discount_basis", "conditions")
 PROMOTION_DETAILS = (
     "activation_date", "duration_months", "effective_start", "effective_end", "date_basis",
@@ -102,7 +101,11 @@ def _record_editor(record: Commitment | ObservedCharge, index: int, mode: str, i
             initial_value = defaults.get(field, getattr(record, field))
             fields[field] = _edit_field(field, initial_value, f"{prefix}{field}")
 
-    edit(("kind", "description", *COMMON) if is_promise else COMMON)
+    if is_promise:
+        edit(("description",))
+    for names in (("kind", "target") if is_promise else ("target",), ("amount", "currency"), ("unit", "tax_mode")):
+        with st.container(horizontal=True):
+            edit(names)
     with st.expander("Tax, dates and conditions"):
         edit((*DETAILS, *(PROMOTION_DETAILS if is_promise else LINE_DETAILS)))
 
@@ -153,12 +156,12 @@ def render_review(review: ReviewData, initial_edits: dict | None = None) -> Revi
     st.subheader("Review the extracted fields" if review.mode == "ai" else "Review the fields")
     st.caption("Compare the values with the source excerpts. Leave unknown values blank.")
     defaults = initial_edits or {}
-    with st.container(border=True):
+    with st.container(border=True, key="pactcheck_review_promises"):
         commitments = tuple(
             _record_editor(record, index, review.mode, defaults)
             for index, record in enumerate(review.commitments, 1)
         )
-    with st.container(border=True):
+    with st.container(border=True, key="pactcheck_review_outcomes"):
         charges = tuple(
             _record_editor(record, index, review.mode, defaults)
             for index, record in enumerate(review.charges, 1)

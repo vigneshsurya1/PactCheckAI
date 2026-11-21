@@ -4,7 +4,7 @@ PactCheck AI is a Streamlit project for checking written broadband and online sh
 
 ## Windows PowerShell setup
 
-The Phase 0 scaffold was checked with Python 3.13.1. Run these commands from the project folder:
+The local build was checked with Python 3.13.1 on Windows. Run these commands from the project folder:
 
 ```powershell
 py -3.13 -m venv .venv
@@ -13,15 +13,15 @@ py -3.13 -m venv .venv
 python -m streamlit run app.py
 ```
 
-If PowerShell blocks activation, use `.\.venv\Scripts\python.exe -m streamlit run app.py` directly. Stop the local server with Ctrl+C.
+Use the project virtual environment for the app and tests. If PowerShell blocks activation, run `.\.venv\Scripts\python.exe -m streamlit run app.py` directly. Stop the local server with Ctrl+C.
 
 ## Tests
 
 ```powershell
-python -m pytest -q
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Run this with the virtual environment active, or replace `python` with `.\.venv\Scripts\python.exe`. The suite covers evidence intake, mocked OpenAI responses, Streamlit review and fallback, ten structured synthetic verifier cases, Phase 4 result sections, and a temporary SQLite save/reopen/delete flow. The suite requires no API key.
+The suite covers evidence intake, mocked OpenAI responses, Streamlit review and fallback, ten structured synthetic verifier cases, Phase 4 result sections, and a temporary SQLite save/reopen/delete flow. The suite requires no API key.
 
 ## Evidence intake
 
@@ -40,6 +40,8 @@ python -m scripts.smoke_extraction --allow-paid-api-call
 ## Review and verification
 
 Review the editable promises and outcome lines, then select **Verify with Python**. After the first verification, valid field edits recalculate the results. Changes show the original and corrected values separately from the source excerpt. Changing source text or an upload clears the review so results stay tied to the selected evidence.
+
+In manual review, use **Add another promise** for competing offers or separate commitments on the same evidence. Refreshing or closing the browser can clear the unsaved case.
 
 Select **Broadband mismatch**, **Broadband valid bill**, or **Shopping delivery fee** to load a labelled offline fixture, then select **Verify with Python**. The supported differences are ₹118.00, ₹0.00, and ₹49.00 respectively. **New check** clears the current active case.
 
@@ -82,5 +84,10 @@ The report records each arm's verdicts, false mismatch accusations, unsupported 
 
 Each live run produces a separate timestamped JSON file under the ignored `evaluation_runs/` folder, with the prompts, schemas, configured model, fixed inputs, expected labels, and a protocol hash. A run with case failures still writes its report and exits with a nonzero code. Offline verifier tests and mocked benchmark tests measure separate behavior from the live baseline.
 
-The [recording sequence](TEST_MATRIX_AND_DEMO.md#7-90120-second-demonstration-plan) uses the three offline fixtures.
+## Submission materials
+
+- [Five-slide outline](SUBMISSION_SLIDES.md)
+- [Local recording checklist and 115-second script](DEMO_RECORDING.md)
+
+Release check on 21 November 2026 · **114 automated tests passed**, including **10/10 offline verifier cases**. Local Streamlit startup returned HTTP 200. Live extraction accuracy and the paired baseline remain unmeasured.
 

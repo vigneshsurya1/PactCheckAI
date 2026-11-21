@@ -149,6 +149,28 @@ def test_timeout_after_preparing_review_preserves_edits(monkeypatch):
     assert app.button(key="extract").label == "Retry extraction"
 
 
+def test_manual_review_can_compare_two_conflicting_offers():
+    app = open_app()
+    app.text_area(key="offer_text").set_value("November plan ₹499 before GST. Correction: ₹599 before GST.")
+    app.text_area(key="outcome_text").set_value("1–30 Nov 2026: monthly plan ₹599 before GST.")
+    app.button(key="manual").click().run()
+    first = app.session_state["review_data"].commitments[0]
+    app.text_input(key=f"review_{first.promise_id}_amount").set_value("499")
+    app.button(key="add_promise").click().run()
+    review = app.session_state["review_data"]
+    assert len(review.commitments) == 2
+    assert app.text_input(key=f"review_{first.promise_id}_amount").value == "499"
+    for promise, amount in zip(review.commitments, ("499", "599"), strict=True):
+        prefix = f"review_{promise.promise_id}_"
+        app.selectbox(key=prefix + "kind").select("fixed_price")
+        app.text_input(key=prefix + "target").set_value("plan")
+        app.text_input(key=prefix + "amount").set_value(amount)
+    app.button(key="verify").click().run()
+    assert not app.exception
+    assert len([item for item in app.warning if "Confirm the accepted offer" in item.value]) == 2
+    assert all("difference" not in item.value for item in app.markdown if "₹" in item.value)
+
+
 @pytest.mark.parametrize("kind", ["image", "pdf"])
 def test_upload_error_recovers_using_pasted_text_and_manual_review(kind):
     app = open_app()

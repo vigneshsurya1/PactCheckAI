@@ -30,7 +30,7 @@ def _show_source(ref: SourceRef, evidence: Evidence) -> None:
         before = text[max(0, start - 100):start]
         after = text[end:end + 100]
         st.html(
-            '<div style="white-space: pre-wrap; overflow-wrap: anywhere;">'
+            '<div class="pactcheck-source">'
             f'{escape(("…" if start > 100 else "") + before)}'
             '<mark style="background: #ffe8a3; color: #352305;">'
             f'{escape(ref.excerpt)}</mark>'
@@ -46,8 +46,8 @@ def render_findings(review: ReviewData, findings: tuple[Finding, ...]) -> None:
     st.subheader("Verification results")
     evidence_by_id = {item.evidence_id: item for item in review.evidence}
     charges = {charge.item_id: charge for charge in review.charges}
-    for promise, finding in zip(review.commitments, findings, strict=True):
-        with st.container(border=True):
+    for index, (promise, finding) in enumerate(zip(review.commitments, findings, strict=True)):
+        with st.container(border=True, key=f"pactcheck_finding_{index}"):
             st.text(promise.description)
             name, alert = STATUS[finding.verdict]
             alert(f"**{name}** · {finding.explanation}")
@@ -66,10 +66,11 @@ def render_findings(review: ReviewData, findings: tuple[Finding, ...]) -> None:
 
             if finding.delta is not None:
                 basis = BASIS[finding.comparison_basis]
-                st.markdown(f"**{_money(finding.delta)} difference** ({basis})")
-                st.caption(
-                    f"Expected {_money(finding.expected_amount)} · Observed {_money(finding.observed_amount)}"
-                )
+                with st.container(key=f"pactcheck_delta_{index}", gap="small"):
+                    st.markdown(f"**{_money(finding.delta)} difference** ({basis})")
+                    st.caption(
+                        f"Expected {_money(finding.expected_amount)} · Observed {_money(finding.observed_amount)}"
+                    )
             if finding.base_delta is not None and finding.comparison_basis != "base":
                 st.caption(f"Base difference {_money(finding.base_delta)}")
             if finding.tax_delta is not None:

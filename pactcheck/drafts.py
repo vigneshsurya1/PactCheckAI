@@ -34,11 +34,18 @@ def _line(entry: LedgerEntry, language: Language) -> str:
             "சம்பந்தப்பட்ட ஆவணம் கிடைக்கும்போது அதைப் பகிர முடியுமா?"
         )
     elif finding.verdict == "needs_review" or not grounded(finding.source_refs):
-        detail = (
-            "Could you clarify which terms and charges apply to this item?"
-            if language == "en" else
-            "இந்த உருப்படிக்கு எந்தச் சலுகை விதிகளும் கட்டணங்களும் பொருந்தும் என்பதைத் தெளிவுபடுத்த முடியுமா?"
-        )
+        if "activation_date" in finding.missing_fields:
+            detail = (
+                "Could you confirm the service activation date?"
+                if language == "en" else
+                "சேவை செயல்படுத்தப்பட்ட தேதியை உறுதிப்படுத்த முடியுமா?"
+            )
+        else:
+            detail = (
+                "Could you clarify which terms and charges apply to this item?"
+                if language == "en" else
+                "இந்த உருப்படிக்கு எந்தச் சலுகை விதிகளும் கட்டணங்களும் பொருந்தும் என்பதைத் தெளிவுபடுத்த முடியுமா?"
+            )
     elif finding.verdict == "matched":
         detail = (
             "The comparable amounts in the written offer and bill agree."

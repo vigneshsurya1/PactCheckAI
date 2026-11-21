@@ -263,6 +263,26 @@ def extract_evidence(
         return _request(provider, selected_model, offer, outcome)
 
 
+def _manual_record(model, id_field, evidence, fields, **defaults):
+    fields = fields or {}
+    excerpt = evidence.raw_text or evidence.extracted_text
+    record = _review_record(model, id_field, evidence, {**defaults, **fields}, excerpt)
+    serialized = record.model_dump(mode="json", include=set(fields))
+    return record.model_copy(update={
+        "corrections": tuple(
+            Correction(field=name, original_value=None, corrected_value=value)
+            for name, value in serialized.items() if value is not None
+        ),
+    })
+
+
+def manual_promise(evidence: Evidence, fields: dict | None = None) -> Commitment:
+    return _manual_record(
+        Commitment, "promise_id", evidence, fields,
+        kind="other", description="Manually entered promise",
+    )
+
+
 def prepare_manual_review(
     offer: PreparedEvidence, outcome: PreparedEvidence, *,
     promise_fields: dict | None = None, charge_fields: dict | None = None,
@@ -270,24 +290,9 @@ def prepare_manual_review(
     """Validate manual fields locally and record their provenance separately from excerpts."""
     _same_case(offer, outcome)
 
-    def bind(model, id_field, evidence, fields, **defaults):
-        fields = fields or {}
-        excerpt = evidence.raw_text or evidence.extracted_text
-        record = _review_record(model, id_field, evidence, {**defaults, **fields}, excerpt)
-        serialized = record.model_dump(mode="json", include=set(fields))
-        return record.model_copy(update={
-            "corrections": tuple(
-                Correction(field=name, original_value=None, corrected_value=value)
-                for name, value in serialized.items() if value is not None
-            ),
-        })
-
     try:
-        promise = bind(
-            Commitment, "promise_id", offer.evidence, promise_fields,
-            kind="other", description="Manually entered promise",
-        )
-        charge = bind(ObservedCharge, "item_id", outcome.evidence, charge_fields)
+        promise = manual_promise(offer.evidence, promise_fields)
+        charge = _manual_record(ObservedCharge, "item_id", outcome.evidence, charge_fields)
     except ValidationError:
         raise ExtractionError(
             "invalid_manual_fields",
