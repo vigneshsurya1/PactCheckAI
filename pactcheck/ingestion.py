@@ -91,7 +91,9 @@ def _read_with_aws(role: str, filename: str, pages: list[bytes], *, kind: str, m
             text, score = cloud.read_text(page)
             texts.append(text)
             scores.append(score)
-            if role == "outcome":
+            # Bills always; quotes only when laid out as a table (an estimate with Qty / Rate columns).
+            # Chats and notes skip this: an invoice reader would invent rows from them.
+            if role == "outcome" or _looks_tabular(text):
                 page_table = cloud.read_expense(page)
                 if page_table is not None:
                     if table is None:
@@ -107,6 +109,11 @@ def _read_with_aws(role: str, filename: str, pages: list[bytes], *, kind: str, m
     except cloud.CloudError as exc:
         _LAST_AWS_ERROR[:] = [f"AWS reading unavailable ({exc}) Read on this computer instead."]
         return None
+
+
+def _looks_tabular(text: str) -> bool:
+    low = text.lower()
+    return bool(re.search(r"\b(?:qty|quantity|nos)\b", low) and re.search(r"\b(?:rate|price|amount)\b", low))
 
 
 def _to_png(data: bytes) -> bytes:

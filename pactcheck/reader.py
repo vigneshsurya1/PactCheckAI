@@ -31,8 +31,12 @@ ITEM_WORDS = {
 }
 FREE = r"\bfree\b|waived?|no charges?|no .{0,20}charge|ilavasam|இலவசம்|complimentary"
 MONTHLY = r"/\s*m(?:on)?th|per month|monthly|a month|\bp\.?m\.?\b|months?|maasam|masam|மாதம்"
+# No GST at all: the price is final. "NO GST (GST Exempt / Not charged)", "non-GST bill"
+NO_GST = (r"\bno\s*gst\b(?!\s*(?:no\b|number|in\b))|gst\s*(?:exempt(?:ed)?|not\s*(?:charged|applicable)|nil)\b"
+          r"|tax\s*(?:exempt|free)\b|non[- ]gst")
 EXCLUSIVE = r"\+\s*(?:\d+\s*%\s*)?(?:gst|tax)|plus\s+(?:\d+\s*%\s*)?(?:gst|tax)|before\s+(?:gst|tax)|excl|exclusive of|without (?:gst|tax)|gst extra|tax extra"
-INCLUSIVE = r"incl(?:usive|uding|\.)?|\binc\.?\s*(?:of\s*)?(?:all\s*)?(?:gst|tax)|gst included|tax included|with (?:gst|tax(?:es)?)\b|all[- ]in|no (?:separate|additional|extra) (?:gst|tax)|no tax"
+INCLUSIVE = (r"incl(?:usive|uding|\.)?|\binc\.?\s*(?:of\s*)?(?:all\s*)?(?:gst|tax)|gst included|tax included|with (?:gst|tax(?:es)?)\b|all[- ]in|no (?:separate|additional|extra) (?:gst|tax)|no tax"
+             r"|" + NO_GST)
 
 
 def _norm(text: str) -> str:
@@ -178,7 +182,8 @@ NOISE = (r"gstin|gst\s*(?:no|number|reg)|\bpan\s*(?:no)?\s*:|\bcin\b|invoice\s*(
          r"|order\s*(?:id|no)|\bdate\s*[:\-]|\btime\s*:|cashier|customer\s*(?:name|id)?\s*:|\bph(?:one)?\s*(?:no)?\s*[:.]|mob(?:ile)?\s*[:.]"
          r"|e-?mail|www\.|\.com\b|address|\broad\b|street|nagar|\bpin\s*(?:code)?\s*[:\-]|mode of payment|payment mode|card no"
          r"|thank|visit again|signature|^estimate\b|reference\s*:|\bref\s*(?:no)?\s*[:.]|^issued\b|/\s*issued\b|prepared by"
-         r"|synthetic|fictional|sample document")
+         r"|synthetic|fictional|sample document"
+         r"|shop\s*no\b|\bapt\.?\s*\d|\bflat\s*no|bill(?:ed)?\s*to\b|ship(?:ped)?\s*to\b|-\s*\d{6}\s*$")  # addresses
 
 
 def is_noise(line: str) -> bool:
@@ -270,7 +275,7 @@ def read_offer_table(text: str) -> list[Commitment] | None:
             valid_until = d.value
     everything_inclusive = bool(re.search(
         r"all[- ]inclusive|(?:gst|tax(?:es)?)\s*(?:inclusive|included)"
-        r"|incl(?:usive|uding|\.)?\s*(?:of\s*)?(?:all\s*)?(?:gst|taxes|tax|cgst)", low_all))
+        r"|incl(?:usive|uding|\.)?\s*(?:of\s*)?(?:all\s*)?(?:gst|taxes|tax|cgst)|" + NO_GST, low_all))
     everything_exclusive = bool(re.search(
         r"(?:\+|plus|excluding|exclusive of|excl\.?|before)\s*(?:all\s*)?(?:gst|taxes|tax)|(?:gst|tax)\s*extra", low_all))
     commitments = []
@@ -996,10 +1001,17 @@ def read_evidence(offer, bill) -> tuple[CaseFacts, list[str]]:
 
 def offer_total_from_text(text: str, commitments: list[Commitment]) -> Decimal | None:
     """The quote's grand total: a printed 'total' line, or the sum of GST-inclusive prices when that is all it promises."""
-    for line in reversed([ln for ln in _norm(text).splitlines() if ln.strip()]):
+    lines = [ln.strip() for ln in _norm(text).splitlines() if ln.strip()]
+    rupee_r = r"(?<![A-Za-z])[Rr](?=\d{1,3}(?:,\d{2,3})*\.\d{2}\b)"  # OCR reads ₹ as R: "Total :R1,160.00"
+    for n in range(len(lines) - 1, -1, -1):
+        line = re.sub(rupee_r, "₹", lines[n])
         low = line.lower()
         if re.search(r"\btotal\b", low) and not re.search(r"sub\s*-?\s*total|minimum|before|taxable|per\b|one unit", low):
-            found = find_amounts(line, find_dates(line, None))
+            found = find_amounts(line[re.search(r"\btotal\b", low).start():], [])
+            if not found and n + 1 < len(lines):  # "Grand Total:" with the amount on the next line
+                nxt = re.sub(rupee_r, "₹", lines[n + 1])
+                if re.fullmatch(r"(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d{1,2})?\s*(?:/-)?", nxt, flags=re.I):
+                    found = find_amounts(nxt, [])
             if found:
                 return found[-1].value
     prices = [c for c in commitments if c.kind in ("fixed_price", "promotional_price")]
