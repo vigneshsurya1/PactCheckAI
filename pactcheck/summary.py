@@ -54,6 +54,12 @@ def answer(findings: list[Finding], facts: CaseFacts | None) -> Answer:
                f"The bill total is {rupees(diff)} more than the quoted total. The items below explain "
                f"{rupees(gap[1])}; check the bill for the rest.")
         result = Answer("yes", "warn", "⚠️", f"Yes, overcharged {rupees(diff)}", sub)
+    elif diff is not None and diff <= 0 and not different:
+        # Both totals are known and the bill is not higher: the money answer is "no", whatever the
+        # line-by-line view shows (a bill discount, items priced differently but the same total).
+        result = (Answer("no", "ok", "✅", f"No, you paid {rupees(-diff)} less than quoted",
+                         "The bill total is lower than the quoted total.") if diff < 0 else
+                  Answer("no", "ok", "✅", "No, not overcharged", "The bill total matches the quoted total."))
     elif total > 0:
         result = Answer("yes", "warn", "⚠️", f"Yes, overcharged {rupees(total)}",
                         "You paid more than promised" + (" (before GST)" if partial else "") + ". Ask the seller to fix it.")

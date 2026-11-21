@@ -197,7 +197,10 @@ NOISE = (r"gstin|gst\s*(?:no|number|reg)|\bpan\s*(?:no)?\s*:|\bcin\b|invoice\s*(
          r"|e-?mail|www\.|\.com\b|address|\broad\b|street|nagar|\bpin\s*(?:code)?\s*[:\-]|mode of payment|payment mode|card no"
          r"|thank|visit again|signature|^estimate\b|reference\s*:|\bref\s*(?:no)?\s*[:.]|^issued\b|/\s*issued\b|prepared by"
          r"|synthetic|fictional|sample document"
-         r"|shop\s*no\b|\bapt\.?\s*\d|\bflat\s*no|bill(?:ed)?\s*to\b|ship(?:ped)?\s*to\b|-\s*\d{6}\s*$")  # addresses
+         r"|shop\s*no\b|\bapt\.?\s*\d|\bflat\s*no|bill(?:ed)?\s*to\b|ship(?:ped)?\s*to\b|-\s*\d{6}\s*$"  # addresses
+         # How the bill is paid, not what it costs: EMI and finance split lines.
+         r"|down\s*-?\s*payment|finance\s*amount|balance\s*(?:for|to\s*be)?\s*finance|loan\s*amount|\bemi\b"
+         r"|amount\s*financed|advance\s*(?:paid|received)|tenure")
 
 
 def is_noise(line: str) -> bool:
@@ -261,7 +264,7 @@ def item_name(clause: str, amount_start: int | None) -> str:
     text = re.sub(r"(₹|\brs\.?|\binr)\s*$", "", text, flags=re.I)
     text = re.sub(r"\b(free|complimentary|waived?|ilavasam|only|mattum|inclusive|including|incl|of gst|with gst|"
                   r"plus gst|\+ ?gst|gst|price|offer|special|just|at|for|is|the|a|an|quoted|product|item|cost|rate|mrp|amount|inr|rs|unit|units|one|final|net|selling|per|each|total"
-                  r"|rough|estimate[ds]?|around|approx(?:imately|\.)?|about|roughly|will|be|with this|this|it|comes? to)\b", " ", text, flags=re.I)
+                  r"|rough|estimate[ds]?|around|approx(?:imately|\.)?|about|roughly|will|be|with this|this|it|comes? to|included|includes)\b", " ", text, flags=re.I)
     # Chat phrasing around a product name: "Hi sir, yes! We have the Samsung TV" -> "Samsung TV"
     text = re.sub(r"^.*?\b(?:we have|we've got|available|i can (?:give|offer)|we (?:can|will) (?:give|offer|provide))\b\s*", "",
                   text, flags=re.I)
@@ -316,7 +319,7 @@ def read_offer_table(text: str) -> list[Commitment] | None:
 
 
 MIN_ORDER = (r"(?:sub\s*-?\s*totals?|orders?|purchases?|bills?|cart(?:\s*value)?)\s*(?:value\s*)?(?:of|above|over|worth)?\s*"
-             r"(?:₹|rs\.?|inr)?\s*([\d,]+(?:\.\d{1,2})?)\s*(?:or more|or above|and above|\+)"
+             r"(?:₹|rs\.?|inr)?\s*([\d,]+(?:\.\d{1,2})?)\s*(?:or more|or above|and above|\+(?!\s*(?:\d+\s*%\s*)?(?:c|s|i)?gst|\s*tax))"
              r"|(?:minimum|min\.?)\s*(?:order|purchase|cart|sub\s*-?\s*total)?\s*(?:value\s*)?(?:of\s*)?(?:₹|rs\.?|inr)?\s*([\d,]+(?:\.\d{1,2})?)")
 
 
@@ -382,23 +385,80 @@ def join_chat(text: str) -> str:
     return "\n".join(messages)
 
 
+def join_label_values(text: str) -> str:
+    """Form-style quotes read one cell per line ("Home Delivery:" / "Free") become "Home Delivery: Free".
+
+    Only a short label ending in ':' followed by a short value line without its own ':' is joined,
+    so headings above a list ("Complimentary offers:") keep the rest of the list on separate lines.
+    """
+    lines = text.splitlines()
+    out: list[str] = []
+    n = 0
+    while n < len(lines):
+        line = lines[n].rstrip()
+        nxt = lines[n + 1].strip() if n + 1 < len(lines) else ""
+        if (re.fullmatch(r"\s*[A-Za-z][\w ()'/.&-]{1,30}\s*[:'’]+\s*", line) and nxt and ":" not in nxt
+                and len(nxt) <= 45 and not re.match(r"[-•*–]", nxt)):  # a bulleted list stays a list
+            out.append(f"{line.strip().rstrip(':’' + chr(39)).rstrip()}: {nxt}")
+            n += 2
+            continue
+        if (re.fullmatch(r"\s*[A-Za-z][\w ()'/.&-]{1,30}", line) and re.match(r":\s*\S", nxt) and len(nxt) <= 46
+                and ":" not in nxt[1:]):
+            out.append(f"{line.strip()}: {nxt[1:].strip()}")  # "Item" / ": Xnova Note 14 5G"
+            n += 2
+            continue
+        out.append(line)
+        n += 1
+    return "\n".join(out)
+
+
+# Lines that state what the whole quote comes to: "Final Price : ₹21,999", "Net Amount Payable".
+TOTAL_LABEL = r"final\s+(?:price|amount|cost|payable)|net\s+(?:amount|payable)|amount\s+payable|total\s+(?:price|cost)"
+# A quote that says its price is all-in: no tax or charge will be added on top.
+ALL_IN = r"no\s+(?:extra|hidden|additional|other)\s+(?:charges?|costs?|fees?)|all[- ]?inclusive|all[- ]in\s+price"
+GENERIC_PRICE_NAMES = {"handset", "device", "product", "unit", "item", "base", "phone", "mobile", "model", "selling",
+                       "list", "ex-showroom", "ex showroom", "price", "cost"}
+NOT_INCLUDED = r"^\s*([A-Za-z][A-Za-z /&.-]{2,30}?)\s*[.:\-]*\s*(?:not\s+(?:included|applicable|opted|required|needed)|excluded|nil)\s*\.?$"
+
+
 def _split_free_items(clause: str) -> list[str]:
     """'a FREE wall mount and FREE installation' is two promises."""
     parts = re.split(r"\s+(?:and|&|,|plus)\s+(?=(?:a\s+)?(?:free|complimentary)\b)", clause, flags=re.I)
     return [p for p in parts if p.strip()]
 
 
+def _percent_discounts(pending: list[tuple[Decimal, str, date | None]], commitments: list[Commitment]) -> list[Commitment]:
+    """'10% discount' / 'Flat 15% off' become a ₹ discount on the quoted one-time prices (worked out in Python).
+
+    Only when the quote names prices to apply it to; percentages without a price stay unpriced (skipped).
+    """
+    base = sum((c.amount for c in commitments if c.kind in ("fixed_price", "promotional_price")
+                and c.unit != "monthly" and c.amount), Decimal(0))
+    if not base:
+        return []
+    modes = {c.tax_mode for c in commitments if c.kind in ("fixed_price", "promotional_price") and c.amount}
+    out = []
+    for percent, clause, until in pending:
+        out.append(Commitment(
+            promise_id="", kind="absolute_discount", item="discount", unit="order",
+            amount=(base * percent / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+            tax_mode=modes.pop() if len(modes) == 1 else "unknown",  # type: ignore[arg-type]
+            description=f"{percent.normalize()}% discount", effective_end=until,
+            sources=[SourceRef(evidence="offer", excerpt=clause)]))
+    return out
+
+
 def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
     table = read_offer_table(text)
     if table:
         return table
-    text = join_chat(text)
+    text = join_label_values(join_chat(text))
     year = first_year(text)
     clauses = [part for c in _clauses(text, split_commas=False) for part in _split_free_items(c)]
     full_low = _norm(text).lower()
     # "No GST" anywhere on the quote, even on a heading that is otherwise skipped
     # ("Estimate from Vasant Kirana (NO GST)"), means its prices are final.
-    global_tax = "inclusive" if re.search(NO_GST, full_low) else "unknown"
+    global_tax = "inclusive" if re.search(NO_GST + "|" + ALL_IN, full_low) else "unknown"
     activation: date | None = None
     for clause in clauses:  # before noise is dropped: "Activation date: 01/10/2026" looks like a header line
         low = clause.lower()
@@ -419,11 +479,21 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
     last_name = ""  # a product name on its own line, for a price on the next line
     headline_name = ""  # "Regarding: …" line naming what the quote is for
     pending_min: Decimal | None = None
+    pending_percent: list[tuple[Decimal, str, date | None]] = []  # "10% discount" lines, priced after the loop
+    after_total_label = False
     for clause in clauses:
         low = clause.lower()
         dates = find_dates(clause, year)
+        # The amount of a total printed on its own line under its label ("Final Price" / "₹21,999.00").
+        amount_only = bool(re.fullmatch(r"(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d{1,2})?\s*(?:/-)?", clause.strip(), flags=re.I))
+        if amount_only and after_total_label:
+            after_total_label = False
+            continue
+        after_total_label = False
         # Totals and conditions restate the deal; they are not separate promises.
-        if re.match(r"(?:final\s+|grand\s+|net\s+)?(?:quoted\s+)?(?:product\s+)?(?:sub\s*-?\s*)?total\b|(?:product\s+)?subtotal\b", low):
+        if re.match(r"(?:final\s+|grand\s+|net\s+)?(?:quoted\s+)?(?:product\s+)?(?:sub\s*-?\s*)?total\b|(?:product\s+)?subtotal\b|"
+                    + TOTAL_LABEL, low):
+            after_total_label = not find_amounts(clause, dates)
             mode = find_tax_mode(low)  # "Total for one unit: INR 1,299 with GST" still says how GST is treated
             target = next((c for c in reversed(commitments) if c.kind in ("fixed_price", "promotional_price")), None)
             if mode != "unknown" and re.search(r"gst|tax", low) and target is not None and target.tax_mode == "unknown":
@@ -435,7 +505,7 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
             pending_min = Decimal(m_min.group(1).replace(",", ""))
             continue
         m_subject = re.match(r"(?:re\w{0,5}d\w{0,3}ng|subject|product|item|model)\s*:\s*(.{3,60})$", low)
-        if m_subject and not find_amounts(clause, dates):  # "Regarding: 6-Seater Dining Table Set"
+        if m_subject and not find_amounts(clause, dates, need_context=True):  # "Regarding: 6-Seater Dining Table Set", "Item: Xnova Note 14 5G"
             headline_name = item_name(clause[m_subject.start(1):], None) or headline_name
             continue
         if clause.rstrip().endswith(":") and not find_amounts(clause, dates):
@@ -443,11 +513,37 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
         if any(d.year_assumed for d in dates):
             warnings.append(f"Year missing in “{clause}”. Assumed {year}.")
         amounts = find_amounts(clause, dates, need_context=True)
+        # "(MRP ₹3,200)" is the list price, not what was promised.
+        priced = [a for a in amounts if not re.search(r"\bmrp\b\s*:?\s*(?:of\s*)?(?:₹|rs\.?|inr)?\s*$", low[max(0, a.start - 14):a.start])]
+        amounts = priced or amounts
+        final_price = bool(re.search(r"after\s+(?:the\s+|a\s+)?(?:\d+(?:\.\d+)?\s*%\s*)?(?:discount|off|offer)|discounted\s+price"
+                                     r"|net\s+price|offer\s+price|special\s+price", low))
+        pct = re.search(r"(\d{1,2}(?:\.\d+)?)\s*%\s*(?:off|discount)|discount\s*(?:of\s*)?(\d{1,2}(?:\.\d+)?)\s*%", low)
+        if pct and not final_price and not re.search(r"cashback", low):
+            # "Flat 15% off on this fan", "10% discount": worked out once the prices are known (below).
+            pct_until = next((d.last or d.value for d in dates if re.search(
+                r"(?:till|until|upto|up to|valid|by|before|through)\s*\w*\s*$", low[max(0, d.start - 20):d.start])), None)
+            pending_percent.append((Decimal(pct.group(1) or pct.group(2)), clause, pct_until))
+            if not amounts:
+                continue
+            amounts = [a for a in amounts if not (pct.start() <= a.start < pct.end())]
+            if not amounts:
+                continue
         is_free = bool(re.search(FREE, low)) and not re.search(r"\bfree (?:speed|data|ott)", low)
         general = bool(re.search(r"no (?:extra|hidden|additional|other|separate) (?:tax |gst )?(?:charges?|cost)|all[- ]?inclusive|best price", low))
         item = find_item(low)
         name = item_name(clause, amounts[0].start if amounts else None) or ((headline_name or last_name) if amounts else "")
+        if amounts and headline_name and name.lower().strip(" :-") in GENERIC_PRICE_NAMES:
+            name = headline_name  # "Handset Price: ₹18,500" under "Item: Nova X1 Pro Smartphone"
         promise = dict(sources=_ref("offer", clause), description=clause[:80])
+        excluded = re.match(NOT_INCLUDED, clause, flags=re.I)
+        if excluded and not amounts:
+            # "Insurance: Not Included" — not part of the deal, so charging for it is an extra charge.
+            label = excluded.group(1).strip(" .:-")
+            commitments.append(Commitment(
+                promise_id="", kind="waived_fee", item=find_item(label.lower()) or "product",  # type: ignore[arg-type]
+                unit="once", sources=_ref("offer", clause), description=f"{label} (not included)"))
+            continue
         if not amounts and not is_free:
             mode = find_tax_mode(low)  # "(Inclusive of GST)" on its own line belongs to the price above it
             if mode != "unknown" and re.search(r"gst|tax", low) and commitments and commitments[-1].tax_mode == "unknown":
@@ -464,7 +560,8 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
         if m:
             min_subtotal = Decimal(m.group(1).replace(",", ""))
             amounts = [a for a in amounts if not (a.start >= m.start(1) and a.end <= m.end(1))]
-        m2 = re.search(r"(?:₹|rs\.?)\s*([\d,]+)\s*(?:or more|\+|and above)", low)
+        # "₹2,000+" / "₹2,000 or more" is a minimum order, but "₹50,000 + GST" is a price plus tax.
+        m2 = re.search(r"(?:₹|rs\.?)\s*([\d,]+)\s*(?:or more|\+(?!\s*(?:\d+\s*%\s*)?(?:c|s|i)?gst|\s*tax)|and above)", low)
         if m2 and min_subtotal is None:
             min_subtotal = Decimal(m2.group(1).replace(",", ""))
             amounts = [a for a in amounts if a.start != m2.start(1)]
@@ -498,7 +595,7 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
                     name.lower().strip(" :-"))):
                 continue  # a heading such as "Complimentary offers:", not a free item
             if free_item == "product":
-                after_free = re.search(r"\b(?:free|complimentary)\s+(.+)$", clause, flags=re.I)
+                after_free = re.search(r".*\b(?:free|complimentary)\s+(.+)$", clause, flags=re.I)  # the last "free …"
                 promise["description"] = (item_name(after_free.group(1), None) if after_free else "") or name
             commitments.append(Commitment(
                 promise_id="", kind="waived_fee", item=free_item,  # type: ignore[arg-type]
@@ -507,14 +604,27 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
             continue
         if not amounts or general and not item:
             continue
-        if re.search(r"\b(?:off|discount)\b", low) and not re.search(r"\d\s*%\s*off", low):
+        if re.search(r"\b(?:off|discount)\b", low) and not re.search(r"\d\s*%\s*off", low) and not final_price:
             off = next((a for a in amounts if re.match(r"\s*(?:off|discount)", low[a.end:])), amounts[0])
             commitments.append(Commitment(
                 promise_id="", kind="absolute_discount", item="discount", amount=off.value, unit="order",
                 tax_mode="unknown", min_subtotal=min_subtotal, effective_start=start, effective_end=end, **promise))
             continue
         money = next((a for a in amounts if a.currency), amounts[0])
-        monthly = bool(re.search(MONTHLY, low))
+        if money.value == 0:
+            # "Processing Fee : ₹0.00" promises that fee is free ("Delivery fee: INR 0.00" after "Free delivery"
+            # is the same promise again).
+            twin = next((c for c in commitments if c.kind == "waived_fee" and item in ("delivery", "installation")
+                         and c.item == item), None)
+            if twin is not None:
+                twin.sources.extend(promise["sources"])
+                continue
+            commitments.append(Commitment(
+                promise_id="", kind="waived_fee", item=item if item in ("installation", "delivery") else "product",  # type: ignore[arg-type]
+                unit="order" if item == "delivery" else "once", **{**promise, "description": name or clause[:40]}))
+            continue
+        # "6:40 PM" in a chat timestamp is a time, not "p.m." (per month).
+        monthly = bool(re.search(MONTHLY, re.sub(r"\b\d{1,2}[:.]\d{2}\s*(?:am|pm)\b", " ", low)))
         duration = find_duration(low)
         then = bool(re.match(r"(?:then|after that|afterwards|thereafter)\b", low))
         relative = bool(duration and re.search(r"first|initial|activ|from now", low)) or (then and previous_duration is not None)
@@ -545,6 +655,7 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
             effective_start=None if relative else start, effective_end=None if relative else end, **promise))
         if duration:
             previous_duration = duration
+    commitments += _percent_discounts(pending_percent, commitments)
     for c in commitments:
         if c.kind == "absolute_discount" and c.min_subtotal is None and pending_min is not None:
             c.min_subtotal = pending_min
@@ -635,7 +746,10 @@ def _rupee_misread_fix(total: Decimal | None, subtotal: Decimal | None) -> Decim
 
 def _stacked_total(lines: list[str]) -> Decimal | None:
     for prev, line in zip(lines, lines[1:]):
-        if re.search(r"grand\s*total|total\s*payable|net\s*payable|amount\s*payable|^total$", prev.lower()):
+        if re.search(r"before\s*tax|taxable|sub\s*-?\s*total", prev.lower()):
+            continue  # "Total Amount Before Tax" is the subtotal
+        if re.search(r"grand\s*total|total\s*payable|net\s*payable|amount\s*payable|^total$|^total\s+(?:invoice\s+)?amount"
+                     r"|^invoice\s+total", prev.lower()):
             m = re.match(r"^\s*(?:₹|rs\.?|inr)?\s*(" + MONEY + r")\s*$", line, flags=re.I)
             if m:
                 return Decimal(m.group(1).replace(",", ""))
@@ -653,6 +767,7 @@ def table_rows(text: str) -> list[dict] | None:
     if header is None:
         return None
     rows: list[dict] = []
+    pending: tuple[str, str] | None = None  # "1. Nova X1 Pro Smartphone" whose amounts are on the next line
     for line in lines[header + 1:]:
         low = line.lower()
         if re.search(TABLE_END, low):
@@ -664,8 +779,16 @@ def table_rows(text: str) -> list[dict] | None:
                 name = re.sub(r"\s+\d{1,3}\s*(?:nos?|pcs?|x)?\s*$", "", name, flags=re.I)
                 name = re.sub(r"\s+\d{4,8}\s*$", "", name)
             name = re.sub(r"^\s*\d{1,2}[.)]?\s+", "", name)  # row number
+            source = [line]
+            if pending is not None and not re.search(r"[a-z]{3,}", name.lower()):
+                name, source = pending[0], [pending[1], line]  # the amounts belong to the name line above
+            pending = None
             rows.append({"name": name.strip(" -:"), "amount": Decimal(money[-1].group().replace(",", "")),
-                         "lines": [line], "open": True})
+                         "lines": source, "open": True})
+        elif re.match(r"^\d{1,2}[.)]\s+[A-Za-z]", line):
+            pending = (re.sub(r"^\d{1,2}[.)]\s+", "", line).strip(), line)  # a new numbered row, amounts to follow
+            if rows:
+                rows[-1]["open"] = False
         elif rows:
             rows[-1]["lines"].append(line)
             extra = re.sub(r"\(\s*\d+(?:\.\d+)?\s*%\s*\)", " ", line).strip()
@@ -803,6 +926,7 @@ def read_bill(text: str, warnings: list[str]) -> tuple[list[ObservedCharge], dat
     last: ObservedCharge | None = None
     split_halves: dict[int, set[str]] = {}  # which GST halves (cgst/sgst) each charge has had
     shared_tax: dict[int, set[str]] = {}  # charges taxed by one GST line printed for the whole bill
+    total_inclusive = False
     for clause in _clauses(text, split_commas=True):
         low = clause.lower()
         if is_noise(clause):
@@ -815,6 +939,8 @@ def read_bill(text: str, warnings: list[str]) -> tuple[list[ObservedCharge], dat
             subtotal = amounts[-1].value
             continue
         if re.search(r"\b(?:grand )?total\b|amount (?:due|payable)|net payable", low) and not re.search(r"recurring|plan|rental", low):
+            if re.search(INCLUSIVE, low) and not re.search(EXCLUSIVE, low):
+                total_inclusive = True  # "Total ₹2,299.00 (incl. GST)": the lines above already include GST
             continue
         if is_tax:
             if last is not None:
@@ -861,7 +987,7 @@ def read_bill(text: str, warnings: list[str]) -> tuple[list[ObservedCharge], dat
             tax_mode = "inclusive"
         charge = ObservedCharge(
             item_id="", item=item, description=clause[:80], amount=value, tax_mode=tax_mode,  # type: ignore[arg-type]
-            tax_rate=find_rate(clause) if "%" in clause else None,
+            tax_rate=find_rate(clause) if "%" in clause and item != "discount" else None,  # "Discount 5%" isn't GST
             sources=_ref("outcome", clause))
         local = [d for d in dates if d.last]
         if local and local[0].value:
@@ -872,12 +998,18 @@ def read_bill(text: str, warnings: list[str]) -> tuple[list[ObservedCharge], dat
             charge.combined_periods = combined
         charges.append(charge)
         last = charge
+    if total_inclusive and not any(c.tax_mode == "exclusive" for c in charges):
+        for c in charges:
+            if c.tax_mode == "unknown":
+                c.tax_mode = "inclusive"
+    goods = sum((c.amount for c in charges if c.item == "product" and c.amount), Decimal(0))
     for n, charge in enumerate(charges, start=1):
         charge.item_id = f"c{n}"
         if order_date and charge.order_date is None and charge.item != "plan":
             charge.order_date = order_date
-        if charge.item == "discount" and subtotal is not None:
-            charge.product_subtotal = subtotal
+        if charge.item == "discount":
+            charge.product_subtotal = subtotal if subtotal is not None else (goods or None)
+            charge.tax_rate = None
     if not charges:
         warnings.append("No bill lines found. Add them below.")
     return charges, bill_date
@@ -895,9 +1027,36 @@ def read_case(offer_text: str, bill_text: str) -> tuple[CaseFacts, list[str]]:
         charges.append(ObservedCharge(
             item_id=f"c{len(charges) + 1}", item="discount", description="No discount on the bill",
             amount=Decimal("0"), product_subtotal=goods or None, order_date=order, tax_mode="inclusive"))
+    charges = _net_unpromised_discount(commitments, charges)
+    pair_generic_names(commitments, charges)
     if not commitments:
         warnings.append("No promises found. Add them below.")
     return CaseFacts(commitments=commitments, charges=charges, bill_date=bill_date), warnings
+
+
+def _net_unpromised_discount(commitments: list[Commitment], charges: list[ObservedCharge]) -> list[ObservedCharge]:
+    """A bill discount nobody promised, on a one-product bill, lowers that product's price.
+
+    "Cooktop 3,200 / Discount -701" is a cooktop at 2,499: compared with a ₹2,499 quote it matches, and
+    with a ₹2,800 quote it was cheaper. Promised discounts are left alone; they are checked on their own.
+    """
+    if any(c.kind == "absolute_discount" for c in commitments):
+        return charges
+    products = [c for c in charges if c.item == "product" and c.amount is not None]
+    discounts = [c for c in charges if c.item == "discount" and c.amount]
+    if len(products) != 1 or not discounts:
+        return charges
+    product = products[0]
+    off = sum((d.amount for d in discounts), Decimal(0))
+    if off >= product.amount:
+        return charges
+    if product.tax_mode == "exclusive" and product.tax_amount is not None and product.tax_rate:
+        product.tax_amount = ((product.amount - off) * product.tax_rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    product.amount -= off
+    for d in discounts:
+        product.sources.extend(d.sources)
+    product.detail = (product.detail + f" (after ₹{off:,.2f} discount on the bill)").strip()
+    return [c for c in charges if c not in discounts]
 
 
 # ---------------------------------------------------------------- itemised quote vs itemised bill
@@ -1033,12 +1192,15 @@ def pair_items(commitments: list[Commitment], charges: list[ObservedCharge]) -> 
 def read_evidence(offer, bill) -> tuple[CaseFacts, list[str]]:
     """Read uploaded evidence. Two itemised PDFs are compared row by row; anything else uses the text reader."""
     offer_table, bill_table = getattr(offer, "table", None), getattr(bill, "table", None)
-    if (bill_table is not None and getattr(bill_table, "source", "") == "textract" and bill_table.items
-            and bill_table.gst[0] == "unknown"):
-        # Textract's invoice reader can drop rows or misread the total. Its rows don't add up here, so
+    textract_bill = bill_table is not None and getattr(bill_table, "source", "") == "textract" and bill_table.items
+    if textract_bill:
+        _trust_printed_total(bill_table, bill.text)
+    if textract_bill and bill_table.gst[0] == "unknown":
+        # Textract's invoice reader can drop rows or misread an amount. Its rows don't add up here, so
         # read the bill's plain text too and use that when it does add up to its total.
         facts, warnings = _read_as_text(offer, bill, None)
         if _adds_up(facts):
+            _borrow_names(facts.charges, bill_table)
             return facts, warnings
     if offer_table is not None and bill_table is not None and offer_table.items and bill_table.items:
         warnings: list[str] = []
@@ -1067,11 +1229,50 @@ def read_evidence(offer, bill) -> tuple[CaseFacts, list[str]]:
             warnings.append("The bill's line amounts don't add up to its total. Check GST and amounts.")
         if not commitments:
             warnings.append("No promises found. Add them below.")
+        pair_generic_names(commitments, charges)
         bill_date, _ = _doc_dates(bill.text)
         return CaseFacts(commitments=commitments, charges=charges, bill_date=bill_date,
                          offer_total=offer_total_from_text(offer.text, commitments),
                          bill_total=bill_table.total), warnings
     return _read_as_text(offer, bill, bill_table)
+
+
+def _trust_printed_total(table, text: str) -> None:
+    """Textract's 'total' field sometimes holds another figure (e.g. "Balance for Finance").
+
+    When the bill's text prints a total that its rows add up to and Textract's field differs, use the
+    printed one.
+    """
+    if table.gst[0] != "unknown":
+        return  # Textract's total already fits its rows (with or without GST): keep it
+    lines = [ln.strip() for ln in _norm(text).splitlines() if ln.strip()]
+    printed = _bill_total(lines) or _stacked_total(lines)
+    rows = sum((i.amount for i in table.items), Decimal(0)) - (table.discount or 0)
+    if printed is not None and printed != table.total and abs(rows - printed) <= 1:
+        table.total = printed
+
+
+def _borrow_names(charges: list[ObservedCharge], table) -> None:
+    """Text read one cell per line can lose item names ('1'); take them from Textract's rows, in order."""
+    named = [c for c in charges if c.item != "discount"]
+    if len(named) != len(table.items):
+        return
+    for charge, row in zip(named, table.items):
+        if not re.search(r"[a-z]{3,}", charge.description.lower()):
+            charge.description = row.title
+            charge.item = _category(row.title, row.detail)  # type: ignore[assignment]
+
+
+def pair_generic_names(commitments: list[Commitment], charges: list[ObservedCharge]) -> None:
+    """A price promised under a generic label ("Handset Price") is about the bill's main product."""
+    products = [c for c in charges if c.item == "product" and c.amount]
+    if not products:
+        return
+    main = max(products, key=lambda c: c.amount)
+    for c in commitments:
+        if (c.kind in ("fixed_price", "promotional_price") and c.item == "product" and not c.charge_ref
+                and c.description.lower().strip(" :-") in GENERIC_PRICE_NAMES):
+            c.charge_ref = main.item_id
 
 
 def _read_as_text(offer, bill, bill_table) -> tuple[CaseFacts, list[str]]:
@@ -1112,8 +1313,9 @@ def offer_total_from_text(text: str, commitments: list[Commitment]) -> Decimal |
     for n in range(len(lines) - 1, -1, -1):
         line = re.sub(rupee_r, "₹", lines[n])
         low = line.lower()
-        if re.search(r"\btotal\b", low) and not re.search(r"sub\s*-?\s*total|minimum|before|taxable|per\b|one unit", low):
-            found = find_amounts(line[re.search(r"\btotal\b", low).start():], [])
+        label = re.search(r"\btotal\b|" + TOTAL_LABEL, low)
+        if label and not re.search(r"sub\s*-?\s*total|minimum|before|taxable|per\b|one unit", low):
+            found = find_amounts(line[label.start():], [])
             if not found and n + 1 < len(lines):  # "Grand Total:" with the amount on the next line
                 nxt = re.sub(rupee_r, "₹", lines[n + 1])
                 if re.fullmatch(r"(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d{1,2})?\s*(?:/-)?", nxt, flags=re.I):
@@ -1121,7 +1323,16 @@ def offer_total_from_text(text: str, commitments: list[Commitment]) -> Decimal |
             if found:
                 return found[-1].value
     prices = [c for c in commitments if c.kind in ("fixed_price", "promotional_price")]
-    others_free = all(c.kind == "waived_fee" for c in commitments if c not in prices)
-    if prices and others_free and all(c.tax_mode == "inclusive" and c.amount is not None for c in prices):
-        return sum((c.amount for c in prices), Decimal(0))  # type: ignore[misc]
+    discounts = [c for c in commitments if c.kind == "absolute_discount" and c.amount is not None]
+    others_free = all(c.kind == "waived_fee" for c in commitments if c not in prices and c not in discounts)
+    if not prices or not others_free or any(c.amount is None or c.unit == "monthly" for c in prices):
+        return None
+    base = sum((c.amount for c in prices), Decimal(0))  # type: ignore[misc]
+    off = sum((d.amount for d in discounts if d.min_subtotal is None or base >= d.min_subtotal), Decimal(0))
+    if all(c.tax_mode == "inclusive" for c in prices):
+        return base - off
+    rates = {c.tax_rate for c in prices}
+    if all(c.tax_mode == "exclusive" for c in prices) and len(rates) == 1 and None not in rates:
+        # "₹50,000 + GST 18%, ₹5,000 discount": the discount comes off before GST, as on a tax invoice.
+        return ((base - off) * (1 + rates.pop() / 100)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return None

@@ -7,6 +7,7 @@ Everything runs on this computer: local OCR, local rules, no AI service.
 from __future__ import annotations
 
 import html
+import os
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -21,6 +22,9 @@ from .insights import forecast, ledger_rows, timeline
 from .reader import read_evidence
 from .schemas import CaseFacts, Commitment, Correction, ObservedCharge, case_verdict
 from .verification import rupees, totals_gap, verify
+
+# Set on the shared demo server: no AWS reading there, and the privacy note says files go to that server.
+HOSTED = os.environ.get("PACTCHECK_HOSTED") == "1"
 
 # ------------------------------------------------------------------ plain-language labels
 
@@ -359,11 +363,16 @@ def _step_documents() -> None:
         with right:
             bill_file = _side("🧾 The bill", "Bill photo, PDF or text",
                               "bill", "Plan ₹599 + GST 18% ₹107.82. Total ₹706.82")
-        if cloud.available():
+        if not HOSTED and cloud.available():
             st.session_state.setdefault("use_aws", True)  # on by default; users can switch it off
             st.toggle("Read photos with AWS Textract (more accurate for handwriting and photos)", key="use_aws")
         read = st.button("Check  →", type="primary", width="stretch")
-        if st.session_state.get("use_aws"):
+        if HOSTED:
+            # A shared demo server: say plainly where files go, and that this is not the private local app.
+            st.markdown("<div class='pc-privacy'>🌐 Public demo. Files are read on the PactCheck demo server and "
+                        "results are kept there for up to a day. Please use sample documents, not personal ones."
+                        "</div>", unsafe_allow_html=True)
+        elif st.session_state.get("use_aws"):
             st.markdown("<div class='pc-privacy'>☁️ Photos and scans are sent to Amazon Textract (US) to read. "
                         "Text PDFs and typed text stay on your computer.</div>", unsafe_allow_html=True)
         else:

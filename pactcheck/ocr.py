@@ -45,6 +45,9 @@ def unglue(text: str) -> str:
     while previous != text:
         previous = text
         text = re.sub(r"(?<=\d[,.])[Oo]|(?<=\d)[Oo](?=[\d,.Oo])|(?<=\.\d)[Oo]|(?<=[\d][,.]\d)[Oo]|(?<=\d\.)[Oo]", "0", text)
+    # A comma read as a full stop inside an amount: "27.726.46" -> "27,726.46", "1.23.456.00" -> "1,23,456.00".
+    text = re.sub(r"(?<![\d.,])(\d{1,2})\.(\d{2})\.(\d{3})\.(\d{2})(?![\d.,])", r"\1,\2,\3.\4", text)
+    text = re.sub(r"(?<![\d.,])(\d{1,3})\.(\d{3})\.(\d{2})(?![\d.,])", r"\1,\2.\3", text)
     # A rupee sign the OCR model doesn't know comes out as some other symbol ("天48,000/-").
     text = re.sub(r"(?<![A-Za-z0-9])[^\x00-\x7F₹](?=\s?\d)", "₹", text)
     text = re.sub(r"\b[Gg]\s?[Ss]\s?[Tt]\b", "GST", text)  # OCR reads GST as 'GsT' / 'Gs T'

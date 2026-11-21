@@ -157,50 +157,55 @@ def _pdf(text: str, path: Path) -> None:
     doc.save(path, garbage=4, deflate=True)
 
 
-def make_files() -> None:
-    FOLDER.mkdir(parents=True, exist_ok=True)
-    for n, (case_id, case) in enumerate(CASES.items()):
+def make_files(cases: dict | None = None, folder: Path | None = None) -> None:
+    cases, folder = cases or CASES, folder or FOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    for n, (case_id, case) in enumerate(cases.items()):
         for role, doc in (("offer", case.offer), ("bill", case.bill)):
             if doc.kind == "image":
-                _image(doc.body, FOLDER / f"case{case_id}_{role}.png", n)
+                _image(doc.body, folder / f"case{case_id}_{role}.png", n)
             elif doc.kind == "pdf":
-                _pdf(doc.body, FOLDER / f"case{case_id}_{role}.pdf")
+                _pdf(doc.body, folder / f"case{case_id}_{role}.pdf")
 
 
 # ---------------------------------------------------------------- evaluation
 
-def _evidence(role: str, case_id: str, doc: Doc, use_aws: bool):
+def _evidence(role: str, case_id: str, doc: Doc, use_aws: bool, folder: Path):
     if doc.kind == "text":
         return ingest_text(role, doc.body)
-    path = FOLDER / f"case{case_id}_{'offer' if role == 'offer' else 'bill'}.{'png' if doc.kind == 'image' else 'pdf'}"
+    path = folder / f"case{case_id}_{'offer' if role == 'offer' else 'bill'}.{'png' if doc.kind == 'image' else 'pdf'}"
     return ingest_file(role, path.name, path.read_bytes(), use_aws=use_aws)
 
 
-def run_case(case_id: str, use_aws: bool = False):
-    case = CASES[case_id]
-    offer = _evidence("offer", case_id, case.offer, use_aws)
-    bill = _evidence("outcome", case_id, case.bill, use_aws)
+def run_case(case_id: str, use_aws: bool = False, cases: dict | None = None, folder: Path | None = None):
+    cases, folder = cases or CASES, folder or FOLDER
+    case = cases[case_id]
+    offer = _evidence("offer", case_id, case.offer, use_aws, folder)
+    bill = _evidence("outcome", case_id, case.bill, use_aws, folder)
     facts, warnings = read_evidence(offer, bill)
     findings = verify(facts)
     return facts, findings, answer(findings, facts), warnings
 
 
-def check(case_id: str, use_aws: bool = False) -> tuple[bool, str]:
-    case = CASES[case_id]
-    _, _, result, _ = run_case(case_id, use_aws)
+def check(case_id: str, use_aws: bool = False, cases: dict | None = None, folder: Path | None = None) -> tuple[bool, str]:
+    case = (cases or CASES)[case_id]
+    _, _, result, _ = run_case(case_id, use_aws, cases, folder)
     ok = result.kind == case.kind and (not case.amount or case.amount in result.headline)
     return ok, f"got [{result.kind}] {result.headline}; expected [{case.kind}] {case.amount}".strip()
 
 
-def run(verbose: bool = False, use_aws: bool = False) -> list[tuple[str, bool, str]]:
+def run(verbose: bool = False, use_aws: bool = False, cases: dict | None = None, folder: Path | None = None,
+        label: str = "mixed-input") -> list[tuple[str, bool, str]]:
+    cases = cases or CASES
     results = []
-    for case_id, case in CASES.items():
-        ok, detail = check(case_id, use_aws)
+    for case_id, case in cases.items():
+        ok, detail = check(case_id, use_aws, cases, folder)
         results.append((case_id, ok, detail))
         if verbose:
-            print(f"{case_id} {'PASS' if ok else 'FAIL'}  {case.offer.kind:>5} vs {case.bill.kind:<5} {case.title}\n      {detail}")
+            print(f"{case_id} {'PASS' if ok else 'FAIL'}  {case.offer.kind:>5} vs {case.bill.kind:<5} {case.title}")
+            print(f"      {detail}")
     passed = sum(ok for _, ok, _ in results)
-    print(f"{passed}/{len(results)} mixed-input cases correct ({'AWS' if use_aws else 'local'} reading)")
+    print(f"{passed}/{len(results)} {label} cases correct ({'AWS' if use_aws else 'local'} reading)")
     return results
 
 
