@@ -41,6 +41,13 @@
 [data-baseweb="popover"] li { color: var(--pc-ink) !important; }
 [data-testid="stFileUploaderDropzone"] { background: #0d1928 !important; border-color: var(--pc-line) !important; }
 [data-testid="stFileUploaderDropzone"] *, [data-testid="stFileUploaderFile"] * { color: var(--pc-ink) !important; }
+/* The uploaded file's chip (Streamlit 1.5x+): name and size on a dark card, not light text on a light chip */
+[data-testid="stFileChip"], [data-testid="stFileUploaderFile"] {
+  background: var(--pc-grey-soft) !important; border: 1px solid var(--pc-line) !important;
+}
+[data-testid="stFileChip"] *, [data-testid="stFileChipName"] { color: var(--pc-ink) !important; }
+[data-testid="stFileChip"] small, [data-testid="stFileChip"] [data-testid="stFileChipName"] ~ * { color: var(--pc-muted) !important; }
+[data-testid="stFileChip"] button { background: transparent !important; }
 [data-testid="stFileUploaderDropzone"] button, [data-testid="stBaseButton-secondary"] {
   background: var(--pc-card) !important; color: var(--pc-ink) !important; border: 1px solid var(--pc-line) !important;
 }
