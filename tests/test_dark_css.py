@@ -13,6 +13,12 @@ def test_uploaded_file_chip_has_a_dark_background_and_light_name():
     assert '[data-testid="stFileChipName"] { color: var(--pc-ink)' in DARK
 
 
+def test_read_document_text_and_teal_buttons_are_readable():
+    # The "text read from your photo" block was dark navy on the dark card (contrast 1.0).
+    assert '[data-testid="stText"], [data-testid="stText"] * { color: var(--pc-ink)' in DARK
+    assert '[data-testid="stBaseButton-primary"] * { color: #06231f' in DARK
+
+
 def test_alerts_and_dropzone_stay_styled():
     for part in ("stFileUploaderDropzone", "stAlertContentWarning"):
         assert part in DARK

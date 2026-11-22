@@ -41,6 +41,10 @@
 [data-baseweb="popover"] li { color: var(--pc-ink) !important; }
 [data-testid="stFileUploaderDropzone"] { background: #0d1928 !important; border-color: var(--pc-line) !important; }
 [data-testid="stFileUploaderDropzone"] *, [data-testid="stFileUploaderFile"] * { color: var(--pc-ink) !important; }
+/* The text read from the documents (st.text): Streamlit colours its inner span itself */
+[data-testid="stText"], [data-testid="stText"] * { color: var(--pc-ink) !important; }
+/* Teal buttons: dark text (light text on teal is too faint) */
+[data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primary"] * { color: #06231f !important; }
 /* The uploaded file's chip (Streamlit 1.5x+): name and size on a dark card, not light text on a light chip */
 [data-testid="stFileChip"], [data-testid="stFileUploaderFile"] {
   background: var(--pc-grey-soft) !important; border: 1px solid var(--pc-line) !important;
