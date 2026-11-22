@@ -48,6 +48,14 @@ def unglue(text: str) -> str:
     # A comma read as a full stop inside an amount: "27.726.46" -> "27,726.46", "1.23.456.00" -> "1,23,456.00".
     text = re.sub(r"(?<![\d.,])(\d{1,2})\.(\d{2})\.(\d{3})\.(\d{2})(?![\d.,])", r"\1,\2,\3.\4", text)
     text = re.sub(r"(?<![\d.,])(\d{1,3})\.(\d{3})\.(\d{2})(?![\d.,])", r"\1,\2.\3", text)
+    # ₹ read as a capital R stuck to an amount: "R2,199.00" -> "₹2,199.00" (not "R2D2" or model codes).
+    text = re.sub(r"(?<![A-Za-z0-9])R(?=\d{1,3}(?:,\d{2,3})+(?:\.\d{2})?\b)", "₹", text)
+    # A handwritten ₹ read as F, only before a full amount with paise: "F4,999.00" -> "₹4,999.00".
+    text = re.sub(r"(?<![A-Za-z0-9])F(?=\d{1,3}(?:,\d{2,3})+\.\d{2}\b)", "₹", text)
+    # Letter o for zero before a unit: "2o L" -> "20 L", "1o kg" -> "10 kg".
+    text = re.sub(r"(?<=\d)[oO](?=\s?(?:l|ltr|litres?|kg|gb|tb|w)\b)", "0", text, flags=re.I)
+    # A handwritten 9 read as q after "Size": "Size q" -> "Size 9".
+    text = re.sub(r"(?i)(\bsize\s*:?\s*)q\b", r"\g<1>9", text)
     # A rupee sign the OCR model doesn't know comes out as some other symbol ("天48,000/-").
     text = re.sub(r"(?<![A-Za-z0-9])[^\x00-\x7F₹](?=\s?\d)", "₹", text)
     text = re.sub(r"\b[Gg]\s?[Ss]\s?[Tt]\b", "GST", text)  # OCR reads GST as 'GsT' / 'Gs T'
@@ -55,6 +63,9 @@ def unglue(text: str) -> str:
     text = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z]{2,})", " ", text)  # '4KSmart' -> '4K Smart'
     text = re.sub(r"(?<=[A-Za-z]{2})(?=\d)", " ", text)
     text = re.sub(r"(?<=\d)(?=[A-Z][a-z])", " ", text)
+    # the camel-case split above breaks "mAh" into "m Ah" ("20,000 m Ah", "20,000m Ah")
+    text = re.sub(r"(?<=\d)\s*m\s+Ah\b", " mAh", text)
+    text = re.sub(r"\bm\s+Ah\b", "mAh", text)
     return text
 
 

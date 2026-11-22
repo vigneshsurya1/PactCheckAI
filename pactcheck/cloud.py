@@ -34,7 +34,9 @@ def _client():
         raise CloudError("No AWS credentials found on this computer.")
     region = os.environ.get("AWS_REGION") or session.region_name or DEFAULT_REGION
     return session.client("textract", region_name=region,
-                          config=Config(connect_timeout=5, read_timeout=40, retries={"max_attempts": 2}))
+                          config=Config(connect_timeout=10, read_timeout=40,
+                                        # "standard" retries also cover dropped connections on flaky networks
+                                        retries={"max_attempts": 4, "mode": "standard"}))
 
 
 def available() -> bool:

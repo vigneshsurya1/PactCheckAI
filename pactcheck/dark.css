@@ -1,0 +1,94 @@
+/* Dark mode: loaded after style.css when the 🌙 toggle is on. Same tokens, dark values. */
+:root {
+  --pc-ink: #e6edf5;
+  --pc-muted: #9fb0c3;
+  --pc-line: #2a394c;
+  --pc-card: #132033;
+  --pc-bg: #0a1422;
+  --pc-brand: #2cc4b0;
+  --pc-brand-soft: #0f3a36;
+  --pc-warn: #f6ad55;
+  --pc-warn-soft: #3a2a12;
+  --pc-ok: #5ee08a;
+  --pc-ok-soft: #10301d;
+  --pc-info: #8fb0ff;
+  --pc-info-soft: #18284a;
+  --pc-grey-soft: #1c2a3c;
+}
+
+.stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] { background: var(--pc-bg) !important; color: var(--pc-ink); }
+[data-testid="stMarkdownContainer"], [data-testid="stMarkdownContainer"] p, [data-testid="stCaptionContainer"],
+[data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p, label, .stRadio label, .stToggle label,
+[data-testid="stExpander"] summary, [data-testid="stExpander"] summary p, [data-testid="stText"] { color: var(--pc-ink) !important; }
+[data-testid="stCaptionContainer"] { color: var(--pc-muted) !important; }
+
+/* Cards, expanders, tabs */
+[data-testid="stVerticalBlockBorderWrapper"], [data-testid="stExpander"] details {
+  background: var(--pc-card) !important; border-color: var(--pc-line) !important; box-shadow: none;
+}
+[data-testid="stExpander"] summary:hover { background: var(--pc-grey-soft) !important; }
+.stTabs [data-baseweb="tab-list"] { background: transparent; }
+.stTabs [data-baseweb="tab"] p { color: var(--pc-muted); }
+.stTabs [aria-selected="true"] p { color: var(--pc-ink); }
+
+/* Inputs */
+.stTextArea textarea, .stTextInput input, [data-baseweb="input"], [data-baseweb="textarea"],
+[data-baseweb="select"] > div, [data-baseweb="base-input"] {
+  background: #0d1928 !important; color: var(--pc-ink) !important; border-color: var(--pc-line) !important;
+}
+.stTextArea textarea::placeholder, .stTextInput input::placeholder { color: #6f8197 !important; }
+[data-baseweb="popover"] ul, [data-baseweb="menu"] { background: var(--pc-card) !important; }
+[data-baseweb="popover"] li { color: var(--pc-ink) !important; }
+[data-testid="stFileUploaderDropzone"] { background: #0d1928 !important; border-color: var(--pc-line) !important; }
+[data-testid="stFileUploaderDropzone"] *, [data-testid="stFileUploaderFile"] * { color: var(--pc-ink) !important; }
+[data-testid="stFileUploaderDropzone"] button, [data-testid="stBaseButton-secondary"] {
+  background: var(--pc-card) !important; color: var(--pc-ink) !important; border: 1px solid var(--pc-line) !important;
+}
+
+/* Buttons */
+.stButton > button:not([kind="primary"]), .stLinkButton > a, .stDownloadButton > button {
+  background: var(--pc-card) !important; color: var(--pc-ink) !important; border-color: var(--pc-line) !important;
+}
+.stButton > button:not([kind="primary"]):hover, .stLinkButton > a:hover { border-color: var(--pc-brand) !important; color: var(--pc-brand) !important; }
+.stButton > button[kind="primary"] { color: #04211e !important; box-shadow: 0 6px 14px rgba(44, 196, 176, .22); }
+.stButton > button[kind="primary"]:hover { background: #3fd6c2 !important; border-color: #3fd6c2 !important; }
+.stButton > button[kind="tertiary"] { background: transparent !important; border: none !important; }
+
+/* Message box (st.code) */
+[data-testid="stCode"] pre, [data-testid="stCode"] code, [data-testid="stCode"] > div { background: #0d1928 !important; color: var(--pc-ink) !important; }
+
+/* Result banner and tiles: dark gradients instead of the light ones */
+.pc-hero.warn { background: linear-gradient(135deg, #3a2a12, #2c200e); border-color: #6b4a1a; }
+.pc-hero.ok { background: linear-gradient(135deg, #10301d, #0c2616); border-color: #23573a; }
+.pc-hero.info { background: linear-gradient(135deg, #18284a, #121f3a); border-color: #2c4373; }
+.pc-hero.grey { background: var(--pc-grey-soft); }
+.pc-tile.diff.warn { border-color: #6b4a1a; }
+.pc-tile.diff.ok { border-color: #23573a; }
+mark { background: #6b5a12; color: var(--pc-ink); }
+
+/* Alerts: Streamlit paints the light background on the inner container, so tint that per alert type */
+[data-testid="stAlert"] { background: transparent !important; }
+[data-testid="stAlertContainer"] { background: var(--pc-grey-soft) !important; border: 1px solid var(--pc-line) !important; }
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]) { background: #3a2a12 !important; border-color: #8a5d1c !important; }
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"]) { background: #18284a !important; border-color: #3a5694 !important; }
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]) { background: #3d1519 !important; border-color: #8f2f37 !important; }
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]) { background: #10301d !important; border-color: #2a6b45 !important; }
+[data-testid="stAlertContainer"] *, [data-testid="stAlertContainer"] p { color: var(--pc-ink) !important; }
+[data-testid="stAlertContentWarning"] svg { fill: #f6ad55 !important; color: #f6ad55 !important; }
+[data-testid="stAlertContentError"] svg { fill: #ff8a8a !important; color: #ff8a8a !important; }
+
+/* Dropdowns (selectbox): the field and the open list */
+[data-testid="stSelectbox"] [role="group"], [data-baseweb="select"] > div {
+  background: #0d1928 !important; border-color: var(--pc-line) !important;
+}
+[data-testid="stSelectbox"] input, [data-testid="stSelectbox"] [role="group"] * { color: var(--pc-ink) !important; }
+[data-testid="stSelectbox"] button { background: transparent !important; }  /* the ▾ arrow: icon uses currentColor */
+[role="listbox"], [role="listbox"] ul, [data-baseweb="popover"] > div { background: var(--pc-card) !important; }
+[role="option"] { background: var(--pc-card) !important; color: var(--pc-ink) !important; }
+[role="option"]:hover, [role="option"][aria-selected="true"] { background: var(--pc-grey-soft) !important; }
+
+/* Number and date fields */
+[data-testid="stNumberInput"] input, [data-testid="stDateInput"] input, [data-testid="stNumberInput"] button {
+  background: #0d1928 !important; color: var(--pc-ink) !important;
+}
+[data-testid="stDataFrame"] { filter: invert(0.88) hue-rotate(180deg); }

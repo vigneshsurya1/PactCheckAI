@@ -14,7 +14,7 @@ from pactcheck.verification import verify
     ("Single-Band WiFi Router", "band", "single band"),
     ("55-INCH 4K SMART TV (LED)", "size", "55 inch"),
     ("43\" Full HD LED TV", "resolution", "Full HD"),
-    ("Phone 8GB RAM 256 GB", "memory", "256 GB + 8 GB"),
+    ("Phone 8GB RAM 256 GB", "memory", "8 GB + 256 GB"),
     ("Fibre plan 100 Mbps", "speed", "100 Mbps"),
     ("2.1 CH soundbar 300W", "channels", "2.1 CH"),
     ("Fridge 253 L 3 star", "capacity", "253 L"),

@@ -56,7 +56,7 @@ def test_phone_estimate_aws(case):
 
 
 def test_ocr_full_stop_for_comma_in_amount():
-    assert unglue("Total Amount Payable R27.726.46") == "Total Amount Payable R27,726.46"
+    assert unglue("Total Amount Payable R27.726.46") == "Total Amount Payable ₹27,726.46"
     assert unglue("Total 1.23.456.00") == "Total 1,23,456.00"
     assert unglue("Date 25.11.2026, price 107.82") == "Date 25.11.2026, price 107.82"
 

@@ -68,6 +68,7 @@ TEXT = {
         "free": "{heading}: offered free, billed {observed}.",
         "feature": "{heading}: offered {promised}, billed {billed}.",
         "extra": "{heading}: not in the offer, billed {observed}.",
+        "gift": "{heading}: offered free, not on the bill. Please confirm it is included.",
         "more": "extra", "less": "less",
         "close": "Please correct the bill. Thank you.",
         "none": "My bill matches your offer. Thank you.",
@@ -82,6 +83,7 @@ TEXT = {
         "free": "{heading}: சலுகையில் இலவசம், பில்லில் {observed}.",
         "feature": "{heading}: சலுகையில் {promised}, பில்லில் {billed}.",
         "extra": "{heading}: சலுகையில் இல்லை, பில்லில் {observed}.",
+        "gift": "{heading}: சலுகையில் இலவசம், ஆனால் பில்லில் இல்லை. இது வழங்கப்படும் என உறுதிப்படுத்தவும்.",
         "more": "கூடுதல்", "less": "குறைவு",
         "close": "பில்லைச் சரிசெய்து தரவும். நன்றி.",
         "none": "எனது பில் உங்கள் சலுகையுடன் பொருந்துகிறது. நன்றி.",
@@ -109,13 +111,21 @@ def build_draft(facts: CaseFacts, findings: list[Finding], language: str) -> str
         for diff in finding.feature_diffs:
             mismatch = True
             lines.append("• " + text["feature"].format(heading=heading, promised=diff.promised, billed=diff.billed))
+        if (finding.verdict == "not_yet_verifiable" and promise.kind == "waived_fee" and promise.item == "product"
+                and "(not included)" not in promise.description):
+            lines.append("• " + text["gift"].format(heading=promise.description))  # a promised free gift
+            continue
         if finding.verdict not in ("potential_mismatch", "needs_review"):
             continue
         if finding.verdict == "needs_review":
             lines.append(f"• {heading}: " + QUESTIONS[language].get(finding.question or "", QUESTIONS[language]["unsupported"]))
             continue
         mismatch = True
-        if promise.kind == "waived_fee":
+        if promise.kind == "waived_fee" and "(not included)" in promise.description:
+            # "Insurance: Not Included" — it wasn't part of the deal, so it was added on, not "offered free"
+            label = promise.description.replace("(not included)", "").strip()
+            lines.append("• " + text["extra"].format(heading=label, observed=rupees(finding.observed)))
+        elif promise.kind == "waived_fee":
             lines.append("• " + text["free"].format(heading=heading, observed=rupees(finding.observed)))
         elif finding.delta_basis == "discount":
             lines.append("• " + text["discount"].format(heading=heading, expected=rupees(finding.expected),

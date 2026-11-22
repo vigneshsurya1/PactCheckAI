@@ -127,6 +127,13 @@ mark { background: #fde68a; padding: 0 .15rem; border-radius: 3px; }
 [data-testid="stFileUploaderDropzone"] { border-radius: 12px; background: var(--pc-bg); }
 .stTextArea textarea, .stTextInput input { border-radius: 10px; }
 
+/* Example gallery thumbnails */
+.pc-thumbs { display: flex; gap: .5rem; margin-bottom: .6rem; }
+.pc-thumbs figure { flex: 1 1 0; margin: 0; text-align: center; }
+.pc-thumbs img { width: 100%; height: 130px; object-fit: cover; object-position: top; border-radius: 10px;
+  border: 1px solid var(--pc-line); }
+.pc-thumbs figcaption { color: var(--pc-muted); font-size: .8rem; margin-top: .2rem; }
+
 @media (max-width: 640px) {
   .pc-tiles { grid-template-columns: 1fr; }
   .pc-hero .headline { font-size: 1.25rem; }

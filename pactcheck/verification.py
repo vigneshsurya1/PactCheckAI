@@ -465,7 +465,7 @@ def verify_promise(promise: Commitment, facts: CaseFacts) -> Finding:
             raise _Review("promised_amount", "The promised amount is unknown.", "promised amount")
         if promise.item == "other" and not name_tokens(promise.description):
             raise _Review("line_match", "Choose the item this promise is about so it can be matched to a bill line.", "item")
-        charge = match_charge(promise, facts.charges)
+        charge = match_charge(promise, _open_lines(promise, facts))
         if charge is None:
             what = promise.description if promise.item in GOODS else ITEM_NAMES[promise.item].capitalize()
             return Finding(
@@ -497,7 +497,7 @@ def verify_promise(promise: Commitment, facts: CaseFacts) -> Finding:
             other for other in facts.commitments
             if other is not promise
             and other.kind in VERIFIED_KINDS
-            and _same_line(other, facts.charges, charge)
+            and _same_line(other, _open_lines(other, facts), charge)
             and _expected_base(other) is not None
             and _expected_base(other) != mine
             and _possibly_applies(other, span)
@@ -572,6 +572,27 @@ def totals_gap(facts: CaseFacts, findings: list[Finding]) -> tuple[Decimal, Deci
     explained = sum((f.delta for f in findings if f.delta is not None and f.verdict in ("matched", "potential_mismatch")),
                     ZERO)
     return (money(difference), money(explained)) if abs(difference - explained) > 1 else None
+
+
+def _open_lines(promise: Commitment, facts: CaseFacts) -> list[ObservedCharge]:
+    """Bill lines a promise may be matched to.
+
+    A free gift ("Laptop Bag: Free") never takes the line a priced product promise already matches
+    ("SwiftBook 14 Laptop ₹42,500"), even when they share a word. Its own line ("Laptop Bag ₹999") still counts.
+    """
+    if promise.kind != "waived_fee" or promise.item not in GOODS:
+        return facts.charges
+    claimed = set()
+    for other in facts.commitments:
+        if other is promise or other.kind not in ("fixed_price", "promotional_price") or other.item not in GOODS:
+            continue
+        try:
+            line = match_charge(other, facts.charges)
+        except _Review:
+            line = None
+        if line is not None:
+            claimed.add(line.item_id)
+    return [c for c in facts.charges if c.item_id not in claimed]
 
 
 def verify(facts: CaseFacts) -> list[Finding]:

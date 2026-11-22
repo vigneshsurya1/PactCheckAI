@@ -26,7 +26,7 @@ ITEM_WORDS = {
     "installation": r"install|set[- ]?up\b|fitting",
     "delivery": r"deliver|shipping|courier",
     "discount": r"discount|coupon|\boff\b|savings",
-    "plan": r"\bplan\b|broadband|internet|wifi|wi-fi|fib(?:re|er)|rental|recurring|subscription|\bpack\b|monthly charge",
+    "plan": r"\bplan\b|broadband|internet|wifi|wi-fi|fib(?:re|er)|rental|recurring|subscription|\bpack\b(?!\s*of\s*\d)|monthly charge",  # "data pack", not "Pack of 4"
     "product": r"product|\bitem\b|\bmrp\b",
 }
 FREE = r"\bfree\b|waived?|no charges?|no .{0,20}charge|ilavasam|இலவசம்|complimentary"
@@ -151,6 +151,9 @@ class _Amount:
     currency: bool  # ₹ / Rs / INR, or written like money (42,000/- or 3,500.00)
 
 
+# A number followed by one of these is a measurement ("20,000 mAh", "5 kg", "1.5 L"), not money.
+MEASURE_UNIT = (r"^\s*(?:mah|ah|kgs?|gms?|grams?|g|gb|tb|mb|mbps|gbps|w|watts?|l|ltrs?|litres?|liters?|ml|mm|cm"
+                r"|inch(?:es)?|ft|feet|tons?)\b")
 PRICE_AFTER = r"^\s*(?:/-?|only|mattum|matum|per\b|/\s*m|a month|monthly|off\b|\+|plus|gst|incl|excl|before|each|rupees)"
 PRICE_BEFORE = (r"(?:price|rate|cost|pay|plan|offer|just|at|for|rs|mrp|charge|fee)\s*[:\-]?\s*$"
                 r"|[a-z)]\s+[-–:=]\s*$|[a-z)][:=]\s*$")  # a price list: "Burger - 250", "Coke: 60"
@@ -177,6 +180,8 @@ def find_amounts(text: str, dates: list[_Date], *, need_context: bool = False) -
         before, after = low[max(0, number_start - 1):number_start], low[number_end:number_end + 12]
         if not currency and "," not in m.group(2) and "." not in m.group(2) and re.search(r"[a-z]+-\s*$", low[max(0, number_start - 12):number_start]):
             continue  # part of a code: SL-OFFER-025, SL-1029
+        if not currency and re.match(MEASURE_UNIT, after):
+            continue  # "20,000 mAh", "150 Ah", "5 kg": a measurement, never a price
         if not currency and (before.isalpha() or re.match(r"-?[a-z]", after)):
             continue  # glued to letters: 55-inch, 4k, 33aaacc, gst18
         if not currency and re.fullmatch(r"(19|20)\d{2}", raw):
@@ -391,7 +396,17 @@ def join_label_values(text: str) -> str:
     Only a short label ending in ':' followed by a short value line without its own ':' is joined,
     so headings above a list ("Complimentary offers:") keep the rest of the list on separate lines.
     """
-    lines = text.splitlines()
+    text = re.sub(r":\s*:", ":", text)  # "Mobile Insurance : : Not Included"
+    raw = text.splitlines()
+    lines: list[str] = []
+    for line in raw:  # a colon on a line of its own belongs to the label above: "Home Delivery" / ":" / "Free"
+        if line.strip() == ":" and lines:
+            lines[-1] = lines[-1].rstrip() + ":"
+        elif lines and re.fullmatch(FORM_LABEL, lines[-1].strip(), flags=re.I) and line.strip() and ":" not in line:
+            lines[-1] = lines[-1].strip() + ":"  # a known label with no colon at all: "Variant" / "16GB RAM / 512GB SSD"
+            lines.append(line)
+        else:
+            lines.append(line)
     out: list[str] = []
     n = 0
     while n < len(lines):
@@ -415,7 +430,7 @@ def join_label_values(text: str) -> str:
 # Lines that state what the whole quote comes to: "Final Price : ₹21,999", "Net Amount Payable".
 TOTAL_LABEL = r"final\s+(?:price|amount|cost|payable)|net\s+(?:amount|payable)|amount\s+payable|total\s+(?:price|cost)"
 # A quote that says its price is all-in: no tax or charge will be added on top.
-ALL_IN = r"no\s+(?:extra|hidden|additional|other)\s+(?:charges?|costs?|fees?)|all[- ]?inclusive|all[- ]in\s+price"
+ALL_IN = r"no\s+(?:extra|hidden|additional|other|service)\s+(?:charges?|costs?|fees?)|all[- ]?inclusive|all[- ]in\s+price"
 GENERIC_PRICE_NAMES = {"handset", "device", "product", "unit", "item", "base", "phone", "mobile", "model", "selling",
                        "list", "ex-showroom", "ex showroom", "price", "cost"}
 NOT_INCLUDED = r"^\s*([A-Za-z][A-Za-z /&.-]{2,30}?)\s*[.:\-]*\s*(?:not\s+(?:included|applicable|opted|required|needed)|excluded|nil)\s*\.?$"
@@ -425,6 +440,27 @@ def _split_free_items(clause: str) -> list[str]:
     """'a FREE wall mount and FREE installation' is two promises."""
     parts = re.split(r"\s+(?:and|&|,|plus)\s+(?=(?:a\s+)?(?:free|complimentary)\b)", clause, flags=re.I)
     return [p for p in parts if p.strip()]
+
+
+# Field names on a form-style estimate, when the reader drops the colon after them.
+FORM_LABEL = (r"(?:product|item|model|variant|colou?r|shade|finish|size|pack(?:\s*size)?|configuration|specs?"
+              r"|specification|capacity|storage|warranty|edition|material|fabric|weight|battery|customer)")
+DETAIL_LABEL = (r"^(?:variant|colou?r|shade|finish|size|pack(?:\s*size)?|configuration|config|specs?|specification"
+                r"|jars?|capacity|storage|memory|ram|warranty|edition|material|fabric|weight|battery"
+                r"|model\s*no\.?)\b\s*[:\-]?\s*\S")
+
+
+def _attach_details(commitments: list[Commitment], lines: list[str], headline: str) -> None:
+    """Put the estimate's variant lines on the product they describe, so features like RAM, colour or size
+    are compared with the bill line ("AeroBook 14 Laptop (8GB RAM / 512GB SSD)")."""
+    if not lines:
+        return
+    products = [c for c in commitments if c.kind in ("fixed_price", "promotional_price") and c.item == "product"]
+    if not products:
+        return
+    target = next((c for c in products if headline and c.description == headline), products[0])
+    target.detail = " ".join([target.detail, *lines]).strip()
+    target.sources.extend(SourceRef(evidence="offer", excerpt=line) for line in lines)
 
 
 def _percent_discounts(pending: list[tuple[Decimal, str, date | None]], commitments: list[Commitment]) -> list[Commitment]:
@@ -481,6 +517,7 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
     pending_min: Decimal | None = None
     pending_percent: list[tuple[Decimal, str, date | None]] = []  # "10% discount" lines, priced after the loop
     after_total_label = False
+    detail_lines: list[str] = []  # "Variant: …", "Colour: …" lines describing the product
     for clause in clauses:
         low = clause.lower()
         dates = find_dates(clause, year)
@@ -491,7 +528,7 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
             continue
         after_total_label = False
         # Totals and conditions restate the deal; they are not separate promises.
-        if re.match(r"(?:final\s+|grand\s+|net\s+)?(?:quoted\s+)?(?:product\s+)?(?:sub\s*-?\s*)?total\b|(?:product\s+)?subtotal\b|"
+        if re.match(r"(?:final\s+|grand\s+|net\s+|agreed\s+|estimated\s+|offer\s+|deal\s+)?(?:quoted\s+)?(?:product\s+)?(?:sub\s*-?\s*)?total\b|(?:product\s+)?subtotal\b|"
                     + TOTAL_LABEL, low):
             after_total_label = not find_amounts(clause, dates)
             mode = find_tax_mode(low)  # "Total for one unit: INR 1,299 with GST" still says how GST is treated
@@ -507,6 +544,12 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
         m_subject = re.match(r"(?:re\w{0,5}d\w{0,3}ng|subject|product|item|model)\s*:\s*(.{3,60})$", low)
         if m_subject and not find_amounts(clause, dates, need_context=True):  # "Regarding: 6-Seater Dining Table Set", "Item: Xnova Note 14 5G"
             headline_name = item_name(clause[m_subject.start(1):], None) or headline_name
+            continue
+        m_detail = re.match(DETAIL_LABEL, low)
+        if m_detail and not any(a.currency for a in find_amounts(clause, dates, need_context=True)):
+            # (a bare count like "Variant : 3 Jars" is a detail, not a ₹3 price)
+            # "Variant: 16GB RAM / 512GB SSD", "Colour: Ocean Blue", "Warranty: 2 Years" describe the product above
+            detail_lines.append(clause.strip())
             continue
         if clause.rstrip().endswith(":") and not find_amounts(clause, dates):
             continue  # a heading such as "Complimentary Offers:"
@@ -530,7 +573,7 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
             if not amounts:
                 continue
         is_free = bool(re.search(FREE, low)) and not re.search(r"\bfree (?:speed|data|ott)", low)
-        general = bool(re.search(r"no (?:extra|hidden|additional|other|separate) (?:tax |gst )?(?:charges?|cost)|all[- ]?inclusive|best price", low))
+        general = bool(re.search(r"no (?:extra|hidden|additional|other|separate|service) (?:tax |gst )?(?:charges?|cost)|all[- ]?inclusive|best price", low))
         item = find_item(low)
         name = item_name(clause, amounts[0].start if amounts else None) or ((headline_name or last_name) if amounts else "")
         if amounts and headline_name and name.lower().strip(" :-") in GENERIC_PRICE_NAMES:
@@ -656,6 +699,7 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
         if duration:
             previous_duration = duration
     commitments += _percent_discounts(pending_percent, commitments)
+    _attach_details(commitments, detail_lines, headline_name)
     for c in commitments:
         if c.kind == "absolute_discount" and c.min_subtotal is None and pending_min is not None:
             c.min_subtotal = pending_min
@@ -772,13 +816,20 @@ def table_rows(text: str) -> list[dict] | None:
         low = line.lower()
         if re.search(TABLE_END, low):
             break
-        money = list(re.finditer(MONEY, line))
+        money = [m for m in re.finditer(MONEY, line)  # not "10,000 mAh": a size, not an amount
+                 if not re.match(MEASURE_UNIT, line[m.end():m.end() + 10].lower())]
         if money and not re.match(r"\s*(?:base|hsn|incl|note|\(?amount)", low):
             name = line[:money[0].start()]
             for _ in range(2):  # trailing quantity and HSN/SAC code columns, in either order
                 name = re.sub(r"\s+\d{1,3}\s*(?:nos?|pcs?|x)?\s*$", "", name, flags=re.I)
                 name = re.sub(r"\s+\d{4,8}\s*$", "", name)
             name = re.sub(r"^\s*\d{1,2}[.)]?\s+", "", name)  # row number
+            if (rows and rows[-1]["open"] and pending is None and not re.search(r"[a-z]", line.lower())
+                    and len(rows[-1]["lines"]) == 1):
+                # "Swift Book 14 Laptop ₹42,500.00" then "42,500.00" alone: the row's Amount column, not a new row
+                rows[-1]["amount"] = Decimal(money[-1].group().replace(",", ""))
+                rows[-1]["lines"].append(line)
+                continue
             source = [line]
             if pending is not None and not re.search(r"[a-z]{3,}", name.lower()):
                 name, source = pending[0], [pending[1], line]  # the amounts belong to the name line above
@@ -1107,7 +1158,7 @@ def _is_discount(title: str, amount: Decimal) -> bool:
 def _category(title: str, detail: str) -> str:
     """Itemised rows keep their own names; only clear installation or delivery lines get those categories."""
     low = title.lower()
-    if re.search(r"install", low):
+    if re.search(ITEM_WORDS["installation"], low):  # "Installation", "Setup Charge", "Fitting"
         return "installation"
     if re.search(r"deliver|shipping|courier", low):
         return "delivery"
@@ -1191,6 +1242,23 @@ def pair_items(commitments: list[Commitment], charges: list[ObservedCharge]) -> 
 
 def read_evidence(offer, bill) -> tuple[CaseFacts, list[str]]:
     """Read uploaded evidence. Two itemised PDFs are compared row by row; anything else uses the text reader."""
+    facts, warnings = _read_evidence(offer, bill)
+    if not facts.itemised_offer:  # itemised quote-vs-invoice rows already carry their own details
+        _attach_bill_details(facts.charges, bill.text)
+    return facts, warnings
+
+
+def _attach_bill_details(charges: list[ObservedCharge], text: str) -> None:
+    """Detail lines printed outside the item table ("Warranty: 1 Year", "Colour: Black") describe the main product."""
+    lines = [ln.strip() for ln in _norm(text).splitlines()
+             if re.match(DETAIL_LABEL, ln.strip().lower()) and not re.search(MONEY, ln)]
+    products = [c for c in charges if c.item == "product" and c.amount]
+    if lines and products:
+        main = max(products, key=lambda c: c.amount)
+        main.detail = " ".join([main.detail, *lines]).strip()
+
+
+def _read_evidence(offer, bill) -> tuple[CaseFacts, list[str]]:
     offer_table, bill_table = getattr(offer, "table", None), getattr(bill, "table", None)
     textract_bill = bill_table is not None and getattr(bill_table, "source", "") == "textract" and bill_table.items
     if textract_bill:

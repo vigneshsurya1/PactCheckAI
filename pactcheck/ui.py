@@ -11,6 +11,7 @@ import os
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
 import streamlit as st
@@ -74,7 +75,23 @@ LOGO_SVG = (
 
 def _css() -> None:
     css = (Path(__file__).parent / "style.css").read_text(encoding="utf-8")
+    if st.session_state.get("dark"):
+        css += "\n" + (Path(__file__).parent / "dark.css").read_text(encoding="utf-8")
     st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
+
+
+def _theme_toggle() -> None:
+    """🌙 / ☀️ switch at the top right. Remembered in the address (?theme=dark) so a reload keeps it."""
+    _, right = st.columns([6, 1])
+    with right:
+        st.toggle("🌙", key="dark", help="Dark mode", on_change=_remember_theme)
+
+
+def _remember_theme() -> None:
+    if st.session_state.get("dark"):
+        st.query_params["theme"] = "dark"
+    elif "theme" in st.query_params:
+        del st.query_params["theme"]
 
 
 def _esc(text: str) -> str:
@@ -88,9 +105,12 @@ def _go(step: int) -> None:
 
 
 def _new_check() -> None:
-    keep = {"uploader_version": st.session_state.get("uploader_version", 0) + 1, "step": 1}
+    keep = {"uploader_version": st.session_state.get("uploader_version", 0) + 1, "step": 1,
+            "dark": bool(st.session_state.get("dark"))}  # a new check keeps the chosen theme
     resume.delete(st.query_params.get("case"))
     st.query_params.clear()
+    if keep["dark"]:
+        st.query_params["theme"] = "dark"
     st.session_state.clear()
     st.session_state.update(keep)
 
@@ -380,7 +400,8 @@ def _step_documents() -> None:
     if read:
         _read_documents(offer_file, bill_file)
 
-    st.markdown("<div class='pc-hint' style='margin-top:1rem'>Try an example</div>", unsafe_allow_html=True)
+    _photo_gallery()
+    st.markdown("<div class='pc-hint' style='margin-top:1rem'>Or a quick text example</div>", unsafe_allow_html=True)
     examples = [("📶 Broadband overcharge", "Broadband mismatch"),
                 ("📶 Broadband correct", "Broadband valid bill"),
                 ("🛒 Delivery fee", "Shopping delivery fee")]
@@ -407,7 +428,64 @@ def _read_documents(offer_file, bill_file) -> None:
         except EvidenceError as exc:
             st.error(str(exc))
             return
-        facts, warnings = read_evidence(offer, bill)
+    _use_evidence(offer, bill, "read")
+    st.rerun()
+
+
+# Real-looking photo pairs bundled with the app (synthetic shops), so anyone can try it in one tap.
+PHOTO_EXAMPLES = [
+    ("orbit", "📱 Mobile shop", "Phone estimate vs tax invoice"),
+    ("greenleaf", "🔊 Speaker offer", "Speaker estimate vs tax invoice"),
+    ("novatech", "💻 Laptop offer", "Laptop estimate vs tax invoice"),
+]
+EXAMPLES_DIR = Path(__file__).parent / "examples"
+
+
+def _photo_gallery() -> None:
+    st.markdown("<div class='pc-card-title' style='margin-top:1.2rem'>✨ Try a real case</div>"
+                "<div class='pc-hint'>Sample photos of a handwritten estimate and the bill. One tap to check.</div>",
+                unsafe_allow_html=True)
+    for col, (key, title, hint) in zip(st.columns(3), PHOTO_EXAMPLES):
+        with col, st.container(border=True):
+            # One compact strip (not two Streamlit columns, which stack into huge photos on phones).
+            st.markdown(
+                "<div class='pc-thumbs'>"
+                f"<figure><img src='{_thumb(key, 'estimate')}' alt='Estimate photo'><figcaption>Estimate</figcaption></figure>"
+                f"<figure><img src='{_thumb(key, 'invoice')}' alt='Bill photo'><figcaption>Bill</figcaption></figure></div>"
+                f"<div class='pc-card-title'>{title}</div><div class='pc-hint'>{hint}</div>", unsafe_allow_html=True)
+            if st.button("Check this  →", key=f"photo_{key}", type="primary", width="stretch"):
+                _check_photo_example(key)
+
+
+@st.cache_data(show_spinner=False)
+def _thumb(key: str, side: str) -> str:
+    """A small JPEG thumbnail as a data URI (a few KB), made once per server."""
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    with Image.open(EXAMPLES_DIR / f"{key}_{side}.jpg") as image:
+        image = image.convert("RGB")
+        image.thumbnail((240, 300))
+        out = BytesIO()
+        image.save(out, "JPEG", quality=70)
+    return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+def _check_photo_example(key: str) -> None:
+    """Read the bundled photos exactly like uploads, then go straight to the result (Edit shows what was read)."""
+    use_aws = bool(st.session_state.get("use_aws"))
+    with st.spinner("Reading the photos…"):
+        offer = ingest_file("offer", f"{key}_estimate.jpg", (EXAMPLES_DIR / f"{key}_estimate.jpg").read_bytes(), use_aws=use_aws)
+        bill = ingest_file("outcome", f"{key}_invoice.jpg", (EXAMPLES_DIR / f"{key}_invoice.jpg").read_bytes(), use_aws=use_aws)
+        _use_evidence(offer, bill, "example")
+        _check()
+    st.rerun()
+
+
+def _use_evidence(offer: Evidence, bill: Evidence, origin: str) -> None:
+    facts, warnings = read_evidence(offer, bill)
     warnings = [e.note for e in (offer, bill) if e.note][:1] + warnings  # e.g. AWS unavailable, read locally
     for record in [*facts.commitments, *facts.charges]:
         evidence = offer if isinstance(record, Commitment) else bill
@@ -418,8 +496,7 @@ def _read_documents(offer_file, bill_file) -> None:
     if not facts.charges:
         facts.charges.append(ObservedCharge(item_id="c1"))
     confidence = {"offer": offer.confidence, "bill": bill.confidence}
-    _set_case(facts, "read", offer.text, bill.text, warnings, confidence)
-    st.rerun()
+    _set_case(facts, origin, offer.text, bill.text, warnings, confidence)
 
 
 def _quote(record) -> None:
@@ -550,6 +627,12 @@ def _name(f, promises: dict[str, Commitment]) -> str:
     return f.label if f.charge_only else _item_name(promises[f.promise_id])
 
 
+def _is_free_gift(promise: Commitment) -> bool:
+    """A free extra item ("Bluetooth Headset", "Carry Pouch"), not a waived fee or a 'not included' line."""
+    return (promise.kind == "waived_fee" and promise.item == "product"
+            and "(not included)" not in promise.description)
+
+
 def _summary_rows(findings, promises: dict[str, Commitment]) -> None:
     rows = []
     for f in findings:
@@ -564,6 +647,8 @@ def _summary_rows(findings, promises: dict[str, Commitment]) -> None:
             line, cls = "Correct", "ok"
         elif f.verdict == "needs_review":
             line, cls = "Need info", "info"
+        elif promises.get(f.promise_id) is not None and _is_free_gift(promises[f.promise_id]):
+            line, cls = "Free gift, not on bill", "info"  # promised extra the invoice doesn't list: confirm with seller
         else:
             line, cls = "Not billed yet", "grey"
         badges = f"<span class='pc-badge {cls}'>{line}</span>"
@@ -708,7 +793,10 @@ def _step_result() -> None:
         code = "en" if lang == "English" else "ta"
         draft = build_draft(facts, findings, code)
         st.code(draft, language=None, wrap_lines=True)
-        st.caption("Tap the copy icon. Nothing is sent.")
+        # wa.me opens WhatsApp (app or web) with the message filled in; the user picks the chat and presses send.
+        st.link_button("💬  Share on WhatsApp", f"https://wa.me/?text={quote(draft)}", width="stretch")
+        st.caption("Copy it, or open WhatsApp with this message ready. You choose who gets it; nothing is sent "
+                   "until you press send there.")
 
     _compare_online(facts)
 
@@ -738,11 +826,13 @@ def _step_result() -> None:
 
 def main() -> None:
     st.set_page_config(page_title="PactCheck", page_icon="✅", layout="centered", initial_sidebar_state="collapsed")
+    st.session_state.setdefault("dark", st.query_params.get("theme") == "dark")
     _css()
     st.session_state.setdefault("step", 1)
     _restore_from_address()
     if st.session_state.step > 1 and "original" not in st.session_state:
         st.session_state.step = 1
+    _theme_toggle()
     _header()
     if st.session_state.step == 1:
         _step_documents()
