@@ -42,7 +42,11 @@ def answer(findings: list[Finding], facts: CaseFacts | None) -> Answer:
             if facts is not None and facts.offer_total is not None and facts.bill_total is not None else None)
     gap = totals_gap(facts, findings) if facts is not None else None
 
-    if diff is not None and diff > 0 and not mismatches and unclear and all(f.question == "tax_basis" for f in unclear):
+    # "The difference is GST added on top" only when the bill visibly adds GST; otherwise an unexplained
+    # difference must not be blamed on GST (e.g. a "free" service billed as its own line).
+    gst_on_bill = facts is not None and any(c.tax_mode == "exclusive" or c.tax_rate for c in facts.charges)
+    if (diff is not None and diff > 0 and not mismatches and unclear and gst_on_bill
+            and all(f.question == "tax_basis" for f in unclear)):
         rates = {c.tax_rate for c in facts.charges if c.tax_rate} if facts is not None else set()
         rate = f" ({next(iter(rates)).normalize()}%)" if len(rates) == 1 else ""
         result = Answer("gst", "warn", "⚠️", f"You paid {rupees(diff)} more than quoted",

@@ -7,3 +7,4 @@ pillow==13.0.0
 pytest==9.2.0
 boto3==1.44.9
 botocore==1.44.9
+openai==3.57.0

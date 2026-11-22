@@ -29,7 +29,8 @@ ITEM_WORDS = {
     "plan": r"\bplan\b|broadband|internet|wifi|wi-fi|fib(?:re|er)|rental|recurring|subscription|\bpack\b(?!\s*of\s*\d)|monthly charge",  # "data pack", not "Pack of 4"
     "product": r"product|\bitem\b|\bmrp\b",
 }
-FREE = r"\bfree\b|waived?|no charges?|no .{0,20}charge|ilavasam|இலவசம்|complimentary"
+FREE = (r"\bfree\b|waived?|no charges?|no .{0,20}charge|ilavasam|இலவசம்|complimentary"
+        r"|\b(?:zero|no|nil)\b.{0,30}\bdeposit\b|\bzero\b.{0,30}\b(?:charges?|fees?|cost)\b")  # "Zero Router Security Deposit"
 MONTHLY = r"/\s*m(?:on)?th|per month|monthly|a month|\bp\.?m\.?\b|months?|maasam|masam|மாதம்"
 # No GST at all: the price is final. "NO GST (GST Exempt / Not charged)", "non-GST bill"
 NO_GST = (r"\bno\s*gst\b(?!\s*(?:no\b|number|in\b))|gst\s*(?:exempt(?:ed)?|not\s*(?:charged|applicable)|nil)\b"
@@ -438,7 +439,9 @@ NOT_INCLUDED = r"^\s*([A-Za-z][A-Za-z /&.-]{2,30}?)\s*[.:\-]*\s*(?:not\s+(?:incl
 
 def _split_free_items(clause: str) -> list[str]:
     """'a FREE wall mount and FREE installation' is two promises."""
-    parts = re.split(r"\s+(?:and|&|,|plus)\s+(?=(?:a\s+)?(?:free|complimentary)\b)", clause, flags=re.I)
+    # also "Installation is FREE (worth 1500), and there is Zero Router Security Deposit required"
+    parts = re.split(r",?\s+(?:and|&|,|plus)\s+(?=(?:a\s+|there\s+is\s+|there's\s+)?(?:free|complimentary|zero|no)\b)",
+                     clause, flags=re.I)
     return [p for p in parts if p.strip()]
 
 
@@ -559,6 +562,11 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
         # "(MRP ₹3,200)" is the list price, not what was promised.
         priced = [a for a in amounts if not re.search(r"\bmrp\b\s*:?\s*(?:of\s*)?(?:₹|rs\.?|inr)?\s*$", low[max(0, a.start - 14):a.start])]
         amounts = priced or amounts
+        # "Installation is FREE (worth ₹1500)": the worth is a value, not a price.
+        worth = [a for a in amounts if re.search(r"\b(?:worth|valued?\s*at)\s*(?:of\s*)?(?:₹|rs\.?|inr)?\s*$",
+                                                 low[max(0, a.start - 16):a.start])]
+        if worth and re.search(FREE, low):
+            amounts = [a for a in amounts if a not in worth]
         final_price = bool(re.search(r"after\s+(?:the\s+|a\s+)?(?:\d+(?:\.\d+)?\s*%\s*)?(?:discount|off|offer)|discounted\s+price"
                                      r"|net\s+price|offer\s+price|special\s+price", low))
         pct = re.search(r"(\d{1,2}(?:\.\d+)?)\s*%\s*(?:off|discount)|discount\s*(?:of\s*)?(\d{1,2}(?:\.\d+)?)\s*%", low)
@@ -638,7 +646,9 @@ def read_offer(text: str, warnings: list[str]) -> list[Commitment]:
                     name.lower().strip(" :-"))):
                 continue  # a heading such as "Complimentary offers:", not a free item
             if free_item == "product":
-                after_free = re.search(r".*\b(?:free|complimentary)\s+(.+)$", clause, flags=re.I)  # the last "free …"
+                after_free = (re.search(r".*\b(?:free|complimentary)\s+(.+)$", clause, flags=re.I)  # the last "free …"
+                              or re.search(r".*\b(?:zero|nil)\s+(.+?)(?:\s+(?:required|needed|charged))?[.!]?$", clause,
+                                           flags=re.I))
                 promise["description"] = (item_name(after_free.group(1), None) if after_free else "") or name
             commitments.append(Commitment(
                 promise_id="", kind="waived_fee", item=free_item,  # type: ignore[arg-type]
@@ -835,7 +845,9 @@ def table_rows(text: str) -> list[dict] | None:
                 name, source = pending[0], [pending[1], line]  # the amounts belong to the name line above
             pending = None
             rows.append({"name": name.strip(" -:"), "amount": Decimal(money[-1].group().replace(",", "")),
-                         "lines": source, "open": True})
+                         "lines": source, "open": True,
+                         # "2. One-time Charges:" is a heading; the next line names the charge
+                         "heading": name.strip().endswith(":")})
         elif re.match(r"^\d{1,2}[.)]\s+[A-Za-z]", line):
             pending = (re.sub(r"^\d{1,2}[.)]\s+", "", line).strip(), line)  # a new numbered row, amounts to follow
             if rows:
@@ -843,6 +855,11 @@ def table_rows(text: str) -> list[dict] | None:
         elif rows:
             rows[-1]["lines"].append(line)
             extra = re.sub(r"\(\s*\d+(?:\.\d+)?\s*%\s*\)", " ", line).strip()
+            if rows[-1].get("heading") and re.search(r"[a-z]{3,}", extra.lower()):
+                # "One-time Charges:" + "Installation Fee (Fiber Connection) One-Time"
+                rows[-1]["heading"] = False
+                rows[-1]["name"] = rows[-1]["name"] + ": " + re.sub(r"\s+one[- ]time\s*$", "", extra, flags=re.I)
+                continue
             # Only the short wrapped part of the name ("Split AC", "Stabilizer"); stop at details
             # such as "Model: …", "Serial: … | GST @ 18%" or a sentence about the offer.
             if (rows[-1]["open"] and extra and len(extra.split()) <= 4 and not re.search(r"[:|]", extra)
@@ -883,6 +900,14 @@ def _read_stacked(lines: list[str], warnings: list[str]) -> list[ObservedCharge]
     return _rows_to_charges(rows, lines, "\n".join(lines), warnings)
 
 
+def _tax_line_amount(line: str) -> Decimal:
+    """The GST on one line. "GST (CGST 9%, SGST 9%) ₹323.91 (CGST) + ₹323.91 (SGST)" is both halves added."""
+    found = [Decimal(m.replace(",", "")) for m in re.findall(MONEY, line)]
+    if len(found) >= 2 and re.search(MONEY + r"[^+\d]{0,12}\+\s*(?:₹|rs\.?|inr|r)?\s*" + MONEY, line, flags=re.I):
+        return sum(found[-2:], Decimal(0))
+    return found[-1]
+
+
 def _rows_to_charges(rows: list[dict], lines: list[str], text: str, warnings: list[str]) -> list[ObservedCharge] | None:
     if not rows:
         return None
@@ -897,7 +922,7 @@ def _rows_to_charges(rows: list[dict], lines: list[str], text: str, warnings: li
     # GST printed as separate lines under the table ("CGST (9%) 424.80").
     tax_lines = [line for line in lines if line not in table_lines and re.search(r"\b(?:c|s|i)?gst\b", line.lower())
                  and not re.search(r"total|gstin|include|incl\.|shown", line.lower()) and re.search(MONEY, line)]
-    taxes = sum((Decimal(re.findall(MONEY, ln)[-1].replace(",", "")) for ln in tax_lines), Decimal(0))
+    taxes = sum((_tax_line_amount(ln) for ln in tax_lines), Decimal(0))
     payable = row_sum - (discount or 0)
     # Lines include GST only when they add up to the total. "Grand Total (Incl. 5% GST)" says the *total*
     # includes GST, which is just as true when GST is added on top of the lines.
@@ -911,7 +936,7 @@ def _rows_to_charges(rows: list[dict], lines: list[str], text: str, warnings: li
         if any(abs(rate_pct - r) <= Decimal("0.05") for r in (Decimal(5), Decimal(12), Decimal(18), Decimal(28))):
             exclusive, taxes = True, implied
             if tax_lines:
-                printed = sum((Decimal(re.findall(MONEY, ln)[-1].replace(",", "")) for ln in tax_lines), Decimal(0))
+                printed = sum((_tax_line_amount(ln) for ln in tax_lines), Decimal(0))
                 if printed != implied:
                     warnings.append(f"The bill's GST lines add up to ₹{printed:,.2f}, but its total includes "
                                     f"₹{implied:,.2f} GST ({rate_pct.normalize()}%). A GST line may be repeated.")
@@ -953,9 +978,17 @@ def read_bill(text: str, warnings: list[str]) -> tuple[list[ObservedCharge], dat
         if d.value and table_order is None and re.search(r"order\s*(?:ed)?\s*(?:placed|date)?\s*(?:on)?\s*:?\s*$", before):
             table_order = d.value
     if table:
+        ranges = [d for d in find_dates(text, year) if d.value and d.last and not d.month_only]
         for charge in table:
             if charge.item != "plan" and charge.order_date is None:
                 charge.order_date = table_order or bill_date  # an invoice is issued on or after the order
+            if charge.item == "plan" and charge.period_start is None:
+                # "Period: 01/10/2023 to 31/10/2023" under the plan row, or the bill's only billing period
+                own = [d for d in find_dates(" ".join(s.excerpt for s in charge.sources), year) if d.value and d.last]
+                span = own[0] if own else (ranges[0] if len(ranges) == 1 else None)
+                if span is not None:
+                    charge.period_start, charge.period_end = span.value, span.last
+                    charge.combined_periods = (span.value.month, span.value.year) != (span.last.month, span.last.year)
         return table, bill_date
     period: tuple[date, date] | None = None
     combined = False

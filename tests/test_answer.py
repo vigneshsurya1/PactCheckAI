@@ -81,3 +81,19 @@ def test_domain_headline_shows_expected_overcharge(case):
     _, _, facts, _, findings = domain_cases.run_case(case)
     result = answer(findings, facts)
     assert result.kind == "yes" and rupees(domain_cases.CASES[case][2]) in result.headline, result
+
+
+def test_difference_is_not_blamed_on_gst_when_the_bill_shows_no_gst():
+    """A 'free' service billed as its own line must read 'overcharged', not 'the difference is GST' (22 Nov)."""
+    from pactcheck.schemas import CaseFacts, Commitment, ObservedCharge
+
+    facts = CaseFacts(
+        commitments=[Commitment(promise_id="p1", kind="fixed_price", item="product", description="Sofa cleaning",
+                                amount=Decimal("2400"), tax_mode="unknown")],
+        charges=[ObservedCharge(item_id="c1", item="product", description="Sofa cleaning", amount=Decimal("2400"),
+                                tax_mode="unknown"),
+                 ObservedCharge(item_id="c2", item="other", description="Stain treatment", amount=Decimal("500"),
+                                tax_mode="unknown")],
+        offer_total=Decimal("2400"), bill_total=Decimal("2900"))
+    result = answer(verify(facts), facts)
+    assert result.kind == "yes" and "₹500.00" in result.headline

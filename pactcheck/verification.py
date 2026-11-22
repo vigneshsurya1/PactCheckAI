@@ -481,8 +481,16 @@ def verify_promise(promise: Commitment, facts: CaseFacts) -> Finding:
                 "One bill line covers several months.",
                 "per-period breakdown",
             )
-        span = charge_span(charge, promise)
         window = promise_window(promise)
+        undated: _Review | None = None
+        try:
+            span = charge_span(charge, promise)
+        except _Review as review:
+            if review.question != "billing_period" or window.start is not None or window.end is not None:
+                raise
+            # A monthly price with no offer dates: the bill's dates only matter if the amount differs
+            # (a part-month bill is charged less). Matching amounts are checked; a difference asks for them.
+            span, undated = None, review
         if not applies(window, span, promise):
             return Finding(
                 promise_id=promise.promise_id,
@@ -515,6 +523,8 @@ def verify_promise(promise: Commitment, facts: CaseFacts) -> Finding:
             finding = _verify_discount(promise, charge)
         else:
             finding = _verify_price(promise, charge)
+        if undated is not None and finding.verdict != "matched":
+            raise undated
     except _Review as review:
         finding = Finding(
             promise_id=promise.promise_id,
@@ -584,13 +594,18 @@ def _open_lines(promise: Commitment, facts: CaseFacts) -> list[ObservedCharge]:
         return facts.charges
     claimed = set()
     for other in facts.commitments:
-        if other is promise or other.kind not in ("fixed_price", "promotional_price") or other.item not in GOODS:
+        if other is promise or other.item not in GOODS:
+            continue
+        priced = other.kind in ("fixed_price", "promotional_price")
+        if not priced and other.kind != "waived_fee":
             continue
         try:
             line = match_charge(other, facts.charges)
         except _Review:
             line = None
-        if line is not None:
+        # Another free/excluded item that names the line better takes it: "Zero Router Security Deposit"
+        # owns "Router Security Deposit ₹1,500", not "free Wi-Fi router".
+        if line is not None and (priced or name_score(other, line) > name_score(promise, line)):
             claimed.add(line.item_id)
     return [c for c in facts.charges if c.item_id not in claimed]
 

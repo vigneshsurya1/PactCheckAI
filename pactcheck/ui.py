@@ -16,7 +16,7 @@ from urllib.parse import quote
 import pandas as pd
 import streamlit as st
 
-from . import cloud, compare, fixtures, resume, summary
+from . import cloud, compare, fixtures, llm, resume, summary
 from .drafts import build_draft
 from .ingestion import Evidence, EvidenceError, excerpt_status, ingest_file, ingest_text
 from .insights import forecast, ledger_rows, timeline
@@ -26,6 +26,9 @@ from .verification import rupees, totals_gap, verify
 
 # Set on the shared demo server: no AWS reading there, and the privacy note says files go to that server.
 HOSTED = os.environ.get("PACTCHECK_HOSTED") == "1"
+# ChatGPT reading: offered locally whenever a key is set; on the public demo only if the server opts in.
+LLM_OFFERED = llm.available() and (not HOSTED or os.environ.get("PACTCHECK_LLM") == "1")
+SESSION_LLM_LIMIT = 15
 
 # ------------------------------------------------------------------ plain-language labels
 
@@ -386,7 +389,17 @@ def _step_documents() -> None:
         if not HOSTED and cloud.available():
             st.session_state.setdefault("use_aws", True)  # on by default; users can switch it off
             st.toggle("Read photos with AWS Textract (more accurate for handwriting and photos)", key="use_aws")
+        if LLM_OFFERED:
+            # Off by default locally; on by default on the public demo (when the server allows it).
+            # ChatGPT reads, Python still does every calculation.
+            st.session_state.setdefault("use_llm", HOSTED)
+            st.toggle("Read with ChatGPT (OpenAI)" + ("" if HOSTED else ", experimental"), key="use_llm",
+                      help="ChatGPT reads both documents; every amount it reports is checked against the document "
+                           "text, and all maths is still done by PactCheck's tested Python rules.")
         read = st.button("Check  →", type="primary", width="stretch")
+        if LLM_OFFERED and st.session_state.get("use_llm"):
+            st.markdown("<div class='pc-privacy'>🤖 Both documents (text and photos) are sent to OpenAI to read."
+                        "</div>", unsafe_allow_html=True)
         if HOSTED:
             # A shared demo server: say plainly where files go, and that this is not the private local app.
             st.markdown("<div class='pc-privacy'>🌐 Public demo. Files are read on the PactCheck demo server and "
@@ -485,7 +498,27 @@ def _check_photo_example(key: str) -> None:
 
 
 def _use_evidence(offer: Evidence, bill: Evidence, origin: str) -> None:
-    facts, warnings = read_evidence(offer, bill)
+    facts = None
+    warnings: list[str] = []
+    if LLM_OFFERED and st.session_state.get("use_llm"):
+        session_used = st.session_state.get("llm_reads", 0)
+        if HOSTED and session_used >= SESSION_LLM_LIMIT:
+            warnings = [f"ChatGPT reading is limited to {SESSION_LLM_LIMIT} checks per visitor on the public demo. "
+                        "Read without it instead."]
+        elif not llm.take_daily_slot():
+            warnings = ["Today's ChatGPT reading limit for the demo is used up. Read without it instead."]
+        else:
+            st.session_state["llm_reads"] = session_used + 1
+    if LLM_OFFERED and st.session_state.get("use_llm") and not warnings:
+        try:
+            facts, warnings = llm.read_case_with_llm(offer, bill)
+        except llm.LLMError as exc:
+            facts, warnings = None, [f"ChatGPT reading unavailable ({exc}) Read without it instead."]
+        except Exception:  # never let an outside service break the check
+            facts, warnings = None, ["ChatGPT reading failed. Read without it instead."]
+    if facts is None:
+        facts, more = read_evidence(offer, bill)
+        warnings = warnings + more
     warnings = [e.note for e in (offer, bill) if e.note][:1] + warnings  # e.g. AWS unavailable, read locally
     for record in [*facts.commitments, *facts.charges]:
         evidence = offer if isinstance(record, Commitment) else bill

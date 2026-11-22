@@ -76,7 +76,11 @@ flowchart LR
 
 - On your computer the app runs offline by default. AWS reading is a visible switch, and the screen says exactly
   what is sent to Amazon Textract (photos and scans only).
-- The public demo reads files on the demo server with the offline reader (no AWS keys there) and says so on screen.
+- ChatGPT reading (OpenAI) is an optional switch. ChatGPT only reads the documents; every amount it reports is
+  checked against the document text, and all maths stays in the tested Python rules. Locally it is off by default.
+- The public demo reads with ChatGPT by default (the switch is visible and the screen says documents go to
+  OpenAI), with the offline reader as fallback. Its spend is capped at 300 reads a day for the server and 15 per
+  visitor. The key stays in a root-only file on the server, never in the code.
 - Nothing is sent to the seller: messages are drafts you copy or open in WhatsApp yourself.
 
 ## Run it on Windows
